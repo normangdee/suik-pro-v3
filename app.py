@@ -17,6 +17,57 @@ st.set_page_config(
     layout="wide",
 )
 
+KNOWN_STOCK_NAMES: Dict[str, str] = {
+    "005930.KS": "삼성전자",
+    "000660.KS": "SK하이닉스",
+    "011200.KS": "HMM",
+    "035420.KS": "NAVER",
+    "035720.KS": "카카오",
+    "005380.KS": "현대차",
+    "000270.KS": "기아",
+    "373220.KS": "LG에너지솔루션",
+    "150900.KQ": "디앤씨미디어",
+    "247540.KQ": "에코프로비엠",
+    "086520.KQ": "에코프로",
+    "196170.KQ": "알테오젠",
+    "NVDA": "NVIDIA",
+    "AAPL": "Apple",
+    "TSLA": "Tesla",
+    "MSFT": "Microsoft",
+    "AMZN": "Amazon",
+    "META": "Meta",
+    "GOOGL": "Alphabet",
+}
+
+
+def get_market_label(resolved_ticker: str) -> str:
+    upper = (resolved_ticker or "").strip().upper()
+    if upper.endswith(".KS"):
+        return "KOSPI"
+    if upper.endswith(".KQ"):
+        return "KOSDAQ"
+    if upper.startswith("^"):
+        return "INDEX"
+    return "US" if upper else ""
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def resolve_stock_name(resolved_ticker: str) -> str:
+    upper = (resolved_ticker or "").strip().upper()
+    if not upper:
+        return ""
+    if upper in KNOWN_STOCK_NAMES:
+        return KNOWN_STOCK_NAMES[upper]
+    try:
+        info = yf.Ticker(upper).info or {}
+        for key in ("shortName", "longName", "displayName"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+    return upper
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame], str, str]:
@@ -24,7 +75,6 @@ def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame
     if not clean:
         return None, "티커가 비어 있습니다.", ""
 
-    # 6자리 숫자면 코스피(.KS) -> 코스닥(.KQ) 순으로 자동 후보 생성
     if clean.isdigit() and len(clean) == 6:
         candidates = [f"{clean}.KS", f"{clean}.KQ"]
     else:
@@ -211,12 +261,14 @@ def call_engine_safely(payload: Dict[str, Any], reset_state: bool = False) -> Tu
     return _fallback_verdict(payload), "fallback_no_engine", None
 
 
-def render_verdict_banner(result: Dict[str, Any], ticker: str, price: float) -> None:
+def render_verdict_banner(result: Dict[str, Any], stock_name: str, ticker: str, price: float) -> None:
     action = str(result.get("action", "HOLD")).upper()
     rank = result.get("rank", 8)
     qty_ratio = float(result.get("qty_ratio", 0.0))
     sell_pct = int(round(qty_ratio * 100))
     reason = result.get("reason", "규칙 평가 완료")
+
+    title_target = f"{stock_name} ({ticker})" if stock_name and stock_name != ticker else ticker
 
     is_sell = "SELL" in action and sell_pct > 0
     if is_sell:
@@ -240,7 +292,7 @@ def render_verdict_banner(result: Dict[str, Any], ticker: str, price: float) -> 
             margin:10px 0 16px 0;
         ">
             <div style="font-size:13px;font-weight:700;letter-spacing:0.4px;color:{border};">
-                {badge} · {ticker} · 기준가 {price:,.2f} · Rank {rank}
+                {badge} · {title_target} · 기준가 {price:,.2f} · Rank {rank}
             </div>
             <div style="font-size:28px;font-weight:800;color:#ffffff;margin-top:4px;">
                 {verdict_main}
@@ -339,6 +391,11 @@ with st.sidebar:
         elif resolved_ticker != ticker:
             st.caption(f"자동 매칭: {ticker} → {resolved_ticker}")
 
+    stock_name = resolve_stock_name(resolved_ticker)
+    market_label = get_market_label(resolved_ticker)
+    if stock_name:
+        st.caption(f"종목명: **{stock_name}** ({market_label})")
+
     default_price = float(df_ohlcv["Close"].iloc[-1]) if df_ohlcv is not None and not df_ohlcv.empty else 24700.0
     default_high = float(df_ohlcv["High"].max()) if df_ohlcv is not None and not df_ohlcv.empty else max(25100.0, default_price)
     default_entry = round(default_price * 0.97, 2) if df_ohlcv is not None and not df_ohlcv.empty else 24000.0
@@ -359,6 +416,28 @@ with st.sidebar:
     reset_pos = st.checkbox("이번 실행 시 포지션 상태 초기화", value=False)
 
 st.title("수익지킴이 PRO v3")
+st.markdown(
+    f"""
+    <div style="
+        display:flex;
+        align-items:baseline;
+        gap:10px;
+        margin:-4px 0 8px 0;
+    ">
+        <span style="font-size:24px;font-weight:800;color:#f8fafc;">{stock_name or resolved_ticker}</span>
+        <span style="font-size:14px;color:#94a3b8;">{resolved_ticker}</span>
+        <span style="
+            font-size:12px;
+            font-weight:700;
+            color:#38bdf8;
+            background:#0f2942;
+            padding:2px 8px;
+            border-radius:999px;
+        ">{market_label}</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 st.caption("내러티브 게이트 · 시장 조류(M) · 계단식 수익 잠금(Ratchet Floor) · 3연패 서킷브레이커")
 
 ratchet_floor = compute_ratchet_floor(entry_price, high_price, ratchet_on)
@@ -386,6 +465,7 @@ with col_btn2:
 
 payload = {
     "ticker": resolved_ticker,
+    "stock_name": stock_name,
     "entry_price": entry_price,
     "current_price": current_price,
     "high_price": high_price,
@@ -405,7 +485,7 @@ if verdict_key not in st.session_state or run_eval or reset_pos:
     st.session_state[verdict_key] = call_engine_safely(payload, reset_state=reset_pos)
 
 verdict, source, raw = st.session_state[verdict_key]
-render_verdict_banner(verdict, resolved_ticker, current_price)
+render_verdict_banner(verdict, stock_name, resolved_ticker, current_price)
 
 with st.expander("엔진 진단 (호출 출처 / 원본 상태)"):
     st.caption(f"판정 출처: {source}")
@@ -413,7 +493,7 @@ with st.expander("엔진 진단 (호출 출처 / 원본 상태)"):
 
 fig = build_price_chart(
     df=df_ohlcv,
-    ticker=resolved_ticker,
+    ticker=f"{stock_name} ({resolved_ticker})" if stock_name and stock_name != resolved_ticker else resolved_ticker,
     entry_price=entry_price,
     high_price=high_price,
     current_price=current_price,
