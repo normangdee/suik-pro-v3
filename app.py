@@ -1,5 +1,4 @@
 import datetime
-import inspect
 from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
@@ -27,7 +26,7 @@ def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame
     try:
         df = yf.download(clean, period=period, interval="1d", auto_adjust=True, progress=False)
         if df is None or df.empty:
-            return None, f"{clean} 시세 데이터를 찾지 못했습니다."
+            return None, f"{clean} 시세 데이터를 찾지 못했습니다. (한국 주식은 .KS 또는 .KQ 확인)"
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         df = df.rename(columns={c: str(c).capitalize() for c in df.columns})
@@ -43,25 +42,23 @@ def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame
         return None, f"조회 오류: {exc}"
 
 
-def call_engine_safely(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """sell_engine_v3의 함수명/인자 차이가 있어도 안전하게 판정 결과를 정규화합니다."""
-    if eng is not None:
-        fn = getattr(eng, "evaluate_sell_signal", None)
-        if callable(fn):
-            try:
-                sig = inspect.signature(fn)
-                params = sig.parameters
-                if len(params) == 1:
-                    raw = fn(payload)
-                else:
-                    filtered = {k: v for k, v in payload.items() if k in params}
-                    raw = fn(**filtered)
-                if isinstance(raw, dict):
-                    return raw
-            except Exception:
-                pass
+def compute_ratchet_floor(entry: float, high: float, enabled: bool) -> Optional[float]:
+    if not enabled or entry <= 0 or high <= entry:
+        return None
+    gain_pct = (high - entry) / entry * 100.0
+    lock_ratio = 0.0
+    if gain_pct >= 50:
+        lock_ratio = 0.70
+    elif gain_pct >= 30:
+        lock_ratio = 0.60
+    elif gain_pct >= 15:
+        lock_ratio = 0.40
+    if lock_ratio == 0.0:
+        return None
+    return entry + (high - entry) * lock_ratio
 
-    # 폴백(엔진 시그니처 불일치 시에도 화면이 멈추지 않게 계산)
+
+def _fallback_verdict(payload: Dict[str, Any]) -> Dict[str, Any]:
     entry = float(payload["entry_price"])
     price = float(payload["current_price"])
     high = float(payload["high_price"])
@@ -77,58 +74,128 @@ def call_engine_safely(payload: Dict[str, Any]) -> Dict[str, Any]:
     if narrative in ("붕괴", "무효", "훼손"):
         return {
             "action": "SELL_ALL",
-            "rank": 1,
+            "rank": 0,
             "qty_ratio": 1.0,
-            "label": "전량 매도",
-            "reason": "내러티브 게이트 이탈(붕괴/무효)",
+            "reason": "내러티브 소멸/붕괴로 전량 청산",
         }
     if floor_price is not None and float(floor_price) > 0 and price <= float(floor_price):
         return {
             "action": "SELL_PARTIAL",
-            "rank": 2,
+            "rank": 4,
             "qty_ratio": 0.5,
-            "label": "분할 매도 (50%)",
-            "reason": f"Ratchet Floor({float(floor_price):.2f}) 이탈",
+            "reason": f"Ratchet Floor({float(floor_price):,.2f}) 이탈",
         }
     if streak >= 3:
         return {
-            "action": "BLOCK_REENTRY",
+            "action": "HOLD",
             "rank": 3,
             "qty_ratio": 0.0,
-            "label": "보유 유지 · 재진입 차단",
-            "reason": "3연패 서킷브레이커 발동",
+            "reason": "3연패 서킷브레이커 발동 (재진입 차단)",
         }
     if regime == "썰물" and dist_days >= 5 and dd_from_high <= -8.0:
         return {
             "action": "SELL_PARTIAL",
-            "rank": 4,
+            "rank": 5,
             "qty_ratio": 0.3,
-            "label": "분할 매도 (30%)",
             "reason": "썰물 레짐 + 분배일 누적 + 고점 반납",
         }
     return {
         "action": "HOLD",
         "rank": 8,
         "qty_ratio": 0.0,
-        "label": "보유 유지",
-        "reason": f"매도 조건 미충족 (수익률 {pnl_pct:+.1f}%, 고점대비 {dd_from_high:+.1f}%)",
+        "reason": f"보유 유지 (수익률 {pnl_pct:+.1f}%, 고점대비 {dd_from_high:+.1f}%)",
     }
 
 
-def compute_ratchet_floor(entry: float, high: float, enabled: bool) -> Optional[float]:
-    if not enabled or high <= entry:
-        return None
-    gain_pct = (high - entry) / entry * 100.0
-    lock_ratio = 0.0
-    if gain_pct >= 50:
-        lock_ratio = 0.70
-    elif gain_pct >= 30:
-        lock_ratio = 0.60
-    elif gain_pct >= 15:
-        lock_ratio = 0.40
-    if lock_ratio == 0.0:
-        return None
-    return entry + (high - entry) * lock_ratio
+def call_engine_safely(payload: Dict[str, Any], reset_state: bool = False) -> Tuple[Dict[str, Any], str, Any]:
+    ticker = payload["ticker"]
+    state_key = f"v3_state_{ticker}"
+
+    if reset_state and state_key in st.session_state:
+        del st.session_state[state_key]
+
+    if eng is not None and hasattr(eng, "evaluate_sell_signal"):
+        try:
+            entry = float(payload["entry_price"])
+            current = float(payload["current_price"])
+            high = float(payload["high_price"])
+            grace_days = int(payload.get("grace_days", 0))
+
+            if state_key not in st.session_state:
+                st.session_state[state_key] = {
+                    "pos": eng.PositionState(
+                        symbol=ticker,
+                        entry_price=entry,
+                        entry_day=0,
+                        peak_price=max(high, current),
+                        fast_leader_grace_until=grace_days,
+                    ),
+                    "acct": eng.AccountState(consecutive_stops=int(payload.get("loss_streak", 0))),
+                    "day": 1,
+                }
+
+            st_obj = st.session_state[state_key]
+            pos = st_obj["pos"]
+            acct = st_obj["acct"]
+            pos.entry_price = entry
+            pos.peak_price = max(pos.peak_price, high, current)
+            pos.fast_leader_grace_until = max(pos.fast_leader_grace_until, grace_days)
+
+            narrative_map = {
+                "유지": eng.NarrativeStatus.INTACT,
+                "주의": eng.NarrativeStatus.WEAKENED,
+                "붕괴": eng.NarrativeStatus.DISSOLVED,
+                "무효": eng.NarrativeStatus.DISSOLVED,
+            }
+            regime_map = {
+                "밀물": eng.MarketRegime.TIDE_IN,
+                "중립": eng.MarketRegime.CAUTION,
+                "썰물": eng.MarketRegime.TIDE_OUT,
+            }
+            pos.narrative = narrative_map.get(payload.get("narrative_status", "유지"), eng.NarrativeStatus.INTACT)
+
+            market = eng.MarketContext(
+                regime=regime_map.get(payload.get("regime", "밀물"), eng.MarketRegime.TIDE_IN),
+                dist_days_25d=int(payload.get("distribution_days", 0)),
+            )
+            bar = eng.BarInput(
+                day_idx=st_obj["day"],
+                open_price=current,
+                close_price=current,
+                ma20=payload.get("ma20"),
+                ma50=payload.get("ma50"),
+                ma200=payload.get("ma200"),
+            )
+            cfg = eng.EngineConfig()
+
+            decision = eng.evaluate_sell_signal(pos, bar, market, acct, cfg)
+            st_obj["day"] += 1
+
+            action_map = {
+                "HOLD": "HOLD",
+                "TRIM": "SELL_PARTIAL",
+                "EXIT_ALL": "SELL_ALL",
+            }
+            normalized = {
+                "action": action_map.get(decision.action, "HOLD"),
+                "rank": decision.priority_rank,
+                "qty_ratio": decision.effective_sell_ratio_of_initial,
+                "reason": f"[{decision.rule_code}] {decision.reason} (잔량 {pos.qty_ratio * 100:.0f}%)",
+            }
+            raw_dump = {
+                "decision": decision.__dict__,
+                "remaining_qty_ratio": pos.qty_ratio,
+                "floor_pnl": pos.floor_pnl,
+                "peak_price": pos.peak_price,
+                "consecutive_stops": acct.consecutive_stops,
+            }
+            return normalized, "sell_engine_v3.evaluate_sell_signal", raw_dump
+        except Exception as exc:
+            fb = _fallback_verdict(payload)
+            fb["reason"] = f"{fb['reason']} (엔진 오류 폴백: {exc})"
+            return fb, "fallback_on_error", {"error": str(exc)}
+
+    return _fallback_verdict(payload), "fallback_no_engine", None
 
 
 def render_verdict_banner(result: Dict[str, Any], ticker: str, price: float) -> None:
@@ -198,24 +265,8 @@ def build_price_chart(
                 name=ticker,
             )
         )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index,
-                y=ma20,
-                mode="lines",
-                name="20일선",
-                line=dict(width=1.5, color="#38bdf8"),
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index,
-                y=ma60,
-                mode="lines",
-                name="60일선",
-                line=dict(width=1.5, color="#a78bfa"),
-            )
-        )
+        fig.add_trace(go.Scatter(x=df.index, y=ma20, mode="lines", name="20일선", line=dict(width=1.5, color="#38bdf8")))
+        fig.add_trace(go.Scatter(x=df.index, y=ma60, mode="lines", name="60일선", line=dict(width=1.5, color="#a78bfa")))
         x_start, x_end = df.index.min(), df.index.max()
     else:
         today = datetime.date.today()
@@ -258,25 +309,27 @@ def build_price_chart(
     return fig
 
 
-# ---------------- 사이드바 ----------------
+if "grace_days" not in st.session_state:
+    st.session_state["grace_days"] = 0
+
 with st.sidebar:
     st.header("1. 포지션 & 내러티브")
-    ticker = st.text_input("종목 티커", value="NVDA").strip().upper()
-    period = st.selectbox("차트 기간", ["3mo", "6mo", "1y", "2y"], index=1)
+    ticker = st.text_input("종목 티커", value="011200.KS").strip().upper()
+    period = st.selectbox("차트 기간", ["3mo", "6mo", "1y", "2y"], index=2)
     auto_fetch = st.checkbox("yfinance 자동 시세 조회", value=True)
 
     df_ohlcv, fetch_err = (None, "")
     if auto_fetch:
         df_ohlcv, fetch_err = fetch_ohlcv(ticker, period=period)
         if fetch_err:
-            st.caption(f"⚠️ {fetch_err} (수동 입력값 사용)")
+            st.caption(f"⚠️ {fetch_err}")
 
-    default_price = float(df_ohlcv["Close"].iloc[-1]) if df_ohlcv is not None and not df_ohlcv.empty else 122.0
-    default_high = float(df_ohlcv["High"].max()) if df_ohlcv is not None and not df_ohlcv.empty else max(122.0, default_price)
+    default_price = float(df_ohlcv["Close"].iloc[-1]) if df_ohlcv is not None and not df_ohlcv.empty else 24700.0
+    default_high = float(df_ohlcv["High"].max()) if df_ohlcv is not None and not df_ohlcv.empty else max(25100.0, default_price)
 
-    entry_price = st.number_input("진입가", min_value=0.01, value=100.0, step=1.0)
-    current_price = st.number_input("현재가 / 체결가", min_value=0.01, value=round(default_price, 2), step=1.0)
-    high_price = st.number_input("보유 중 최고가", min_value=0.01, value=round(max(default_high, current_price), 2), step=1.0)
+    entry_price = st.number_input("진입가", min_value=0.01, value=24000.0, step=100.0)
+    current_price = st.number_input("현재가 / 체결가", min_value=0.01, value=round(default_price, 2), step=100.0)
+    high_price = st.number_input("보유 중 최고가", min_value=0.01, value=round(max(default_high, current_price), 2), step=100.0)
     ratchet_on = st.checkbox("Ratchet Floor 자동 계산", value=True)
     narrative_status = st.selectbox("내러티브 상태", ["유지", "주의", "붕괴", "무효"], index=0)
 
@@ -285,17 +338,20 @@ with st.sidebar:
     distribution_days = st.slider("25일 분배일 누적", 0, 10, 2)
     loss_streak = st.number_input("연속 손절 횟수", min_value=0, max_value=10, value=0)
 
-    st.header("3. 유예 / 제어")
-    grace_days = st.number_input("유예 잔여일", min_value=0, max_value=120, value=0)
+    st.header("3. 유예 / 상태 제어")
+    st.caption(f"현재 유예 잔여일: {st.session_state['grace_days']}일")
+    reset_pos = st.checkbox("이번 실행 시 포지션 상태 초기화", value=False)
 
-
-# ---------------- 메인 화면 ----------------
 st.title("수익지킴이 PRO v3")
 st.caption("내러티브 게이트 · 시장 조류(M) · 계단식 수익 잠금(Ratchet Floor) · 3연패 서킷브레이커")
 
 ratchet_floor = compute_ratchet_floor(entry_price, high_price, ratchet_on)
 pnl_pct = ((current_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
 dd_high_pct = ((current_price - high_price) / high_price * 100.0) if high_price > 0 else 0.0
+
+ma20_val = float(df_ohlcv["Close"].rolling(20).mean().iloc[-1]) if df_ohlcv is not None and len(df_ohlcv) >= 20 else None
+ma50_val = float(df_ohlcv["Close"].rolling(50).mean().iloc[-1]) if df_ohlcv is not None and len(df_ohlcv) >= 50 else None
+ma200_val = float(df_ohlcv["Close"].rolling(200).mean().iloc[-1]) if df_ohlcv is not None and len(df_ohlcv) >= 200 else None
 
 k1, k2, k3, k4, k5 = st.columns(5)
 k1.metric("시장 조류", f"{regime}", f"분배일 {distribution_days}")
@@ -304,16 +360,13 @@ k3.metric("최고가", f"{high_price:,.2f}", f"{dd_high_pct:+.1f}%")
 k4.metric("잠금 바닥선", f"{ratchet_floor:,.2f}" if ratchet_floor else "미설정", "Ratchet Floor")
 k5.metric("3연패 차단", "차단됨" if loss_streak >= 3 else "정상", f"연속손절 {loss_streak}회")
 
-if "last_verdict" not in st.session_state:
-    st.session_state["last_verdict"] = None
-
 col_btn1, col_btn2 = st.columns([3, 1])
 with col_btn1:
     run_eval = st.button("오늘 매도 판정 실행", type="primary", use_container_width=True)
 with col_btn2:
     if st.button("8주 유예(+40일) 부여", use_container_width=True):
-        grace_days += 40
-        st.toast("40일 유예가 반영되었습니다.")
+        st.session_state["grace_days"] += 40
+        st.toast(f"유예 잔여일: {st.session_state['grace_days']}일")
 
 payload = {
     "ticker": ticker,
@@ -325,13 +378,21 @@ payload = {
     "regime": regime,
     "distribution_days": distribution_days,
     "loss_streak": loss_streak,
-    "grace_days": grace_days,
+    "grace_days": st.session_state["grace_days"],
+    "ma20": ma20_val,
+    "ma50": ma50_val,
+    "ma200": ma200_val,
 }
 
-if run_eval or st.session_state["last_verdict"] is None:
-    st.session_state["last_verdict"] = call_engine_safely(payload)
+if "last_verdict" not in st.session_state or run_eval or reset_pos:
+    st.session_state["last_verdict"] = call_engine_safely(payload, reset_state=reset_pos)
 
-render_verdict_banner(st.session_state["last_verdict"], ticker, current_price)
+verdict, source, raw = st.session_state["last_verdict"]
+render_verdict_banner(verdict, ticker, current_price)
+
+with st.expander("엔진 진단 (호출 출처 / 원본 상태)"):
+    st.caption(f"판정 출처: {source}")
+    st.json({"payload": payload, "engine_raw": raw})
 
 fig = build_price_chart(
     df=df_ohlcv,
