@@ -19,27 +19,40 @@ st.set_page_config(
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame], str]:
+def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame], str, str]:
     clean = (ticker or "").strip().upper()
     if not clean:
-        return None, "티커가 비어 있습니다."
-    try:
-        df = yf.download(clean, period=period, interval="1d", auto_adjust=True, progress=False)
-        if df is None or df.empty:
-            return None, f"{clean} 시세 데이터를 찾지 못했습니다. (한국 주식은 .KS 또는 .KQ 확인)"
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df.rename(columns={c: str(c).capitalize() for c in df.columns})
-        needed = {"Open", "High", "Low", "Close"}
-        if not needed.issubset(df.columns):
-            return None, f"{clean} OHLC 컬럼이 불완전합니다."
-        if "Volume" not in df.columns:
-            df["Volume"] = 0
-        df = df.dropna(subset=["Close"]).copy()
-        df.index = pd.to_datetime(df.index)
-        return df, ""
-    except Exception as exc:
-        return None, f"조회 오류: {exc}"
+        return None, "티커가 비어 있습니다.", ""
+
+    # 6자리 숫자면 코스피(.KS) -> 코스닥(.KQ) 순으로 자동 후보 생성
+    if clean.isdigit() and len(clean) == 6:
+        candidates = [f"{clean}.KS", f"{clean}.KQ"]
+    else:
+        candidates = [clean]
+
+    last_err = f"{clean} 시세 데이터를 찾지 못했습니다."
+    for cand in candidates:
+        try:
+            df = yf.download(cand, period=period, interval="1d", auto_adjust=True, progress=False)
+            if df is None or df.empty:
+                last_err = f"{cand} 시세 데이터를 찾지 못했습니다."
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = df.rename(columns={c: str(c).capitalize() for c in df.columns})
+            needed = {"Open", "High", "Low", "Close"}
+            if not needed.issubset(df.columns):
+                last_err = f"{cand} OHLC 컬럼이 불완전합니다."
+                continue
+            if "Volume" not in df.columns:
+                df["Volume"] = 0
+            df = df.dropna(subset=["Close"]).copy()
+            df.index = pd.to_datetime(df.index)
+            return df, "", cand
+        except Exception as exc:
+            last_err = f"{cand} 조회 오류: {exc}"
+
+    return None, f"{last_err} (수동으로 .KS/.KQ를 지정하거나 직접 입력하세요)", clean
 
 
 def compute_ratchet_floor(entry: float, high: float, enabled: bool) -> Optional[float]:
@@ -314,22 +327,25 @@ if "grace_days" not in st.session_state:
 
 with st.sidebar:
     st.header("1. 포지션 & 내러티브")
-    ticker = st.text_input("종목 티커", value="011200.KS").strip().upper()
+    ticker = st.text_input("종목 티커 (6자리 숫자 가능)", value="011200").strip().upper()
     period = st.selectbox("차트 기간", ["3mo", "6mo", "1y", "2y"], index=2)
     auto_fetch = st.checkbox("yfinance 자동 시세 조회", value=True)
 
-    df_ohlcv, fetch_err = (None, "")
+    df_ohlcv, fetch_err, resolved_ticker = (None, "", ticker)
     if auto_fetch:
-        df_ohlcv, fetch_err = fetch_ohlcv(ticker, period=period)
+        df_ohlcv, fetch_err, resolved_ticker = fetch_ohlcv(ticker, period=period)
         if fetch_err:
             st.caption(f"⚠️ {fetch_err}")
+        elif resolved_ticker != ticker:
+            st.caption(f"자동 매칭: {ticker} → {resolved_ticker}")
 
     default_price = float(df_ohlcv["Close"].iloc[-1]) if df_ohlcv is not None and not df_ohlcv.empty else 24700.0
     default_high = float(df_ohlcv["High"].max()) if df_ohlcv is not None and not df_ohlcv.empty else max(25100.0, default_price)
+    default_entry = round(default_price * 0.97, 2) if df_ohlcv is not None and not df_ohlcv.empty else 24000.0
 
-    entry_price = st.number_input("진입가", min_value=0.01, value=24000.0, step=100.0)
-    current_price = st.number_input("현재가 / 체결가", min_value=0.01, value=round(default_price, 2), step=100.0)
-    high_price = st.number_input("보유 중 최고가", min_value=0.01, value=round(max(default_high, current_price), 2), step=100.0)
+    entry_price = st.number_input("진입가", min_value=0.01, value=default_entry, step=100.0, key=f"entry_{resolved_ticker}")
+    current_price = st.number_input("현재가 / 체결가", min_value=0.01, value=round(default_price, 2), step=100.0, key=f"curr_{resolved_ticker}")
+    high_price = st.number_input("보유 중 최고가", min_value=0.01, value=round(max(default_high, current_price), 2), step=100.0, key=f"high_{resolved_ticker}")
     ratchet_on = st.checkbox("Ratchet Floor 자동 계산", value=True)
     narrative_status = st.selectbox("내러티브 상태", ["유지", "주의", "붕괴", "무효"], index=0)
 
@@ -369,7 +385,7 @@ with col_btn2:
         st.toast(f"유예 잔여일: {st.session_state['grace_days']}일")
 
 payload = {
-    "ticker": ticker,
+    "ticker": resolved_ticker,
     "entry_price": entry_price,
     "current_price": current_price,
     "high_price": high_price,
@@ -384,11 +400,12 @@ payload = {
     "ma200": ma200_val,
 }
 
-if "last_verdict" not in st.session_state or run_eval or reset_pos:
-    st.session_state["last_verdict"] = call_engine_safely(payload, reset_state=reset_pos)
+verdict_key = f"last_verdict_{resolved_ticker}"
+if verdict_key not in st.session_state or run_eval or reset_pos:
+    st.session_state[verdict_key] = call_engine_safely(payload, reset_state=reset_pos)
 
-verdict, source, raw = st.session_state["last_verdict"]
-render_verdict_banner(verdict, ticker, current_price)
+verdict, source, raw = st.session_state[verdict_key]
+render_verdict_banner(verdict, resolved_ticker, current_price)
 
 with st.expander("엔진 진단 (호출 출처 / 원본 상태)"):
     st.caption(f"판정 출처: {source}")
@@ -396,7 +413,7 @@ with st.expander("엔진 진단 (호출 출처 / 원본 상태)"):
 
 fig = build_price_chart(
     df=df_ohlcv,
-    ticker=ticker,
+    ticker=resolved_ticker,
     entry_price=entry_price,
     high_price=high_price,
     current_price=current_price,
