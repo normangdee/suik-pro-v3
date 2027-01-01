@@ -51,6 +51,15 @@ def get_market_label(resolved_ticker: str) -> str:
     return "US" if upper else ""
 
 
+def get_benchmark_ticker(resolved_ticker: str) -> str:
+    upper = (resolved_ticker or "").strip().upper()
+    if upper.endswith(".KS"):
+        return "^KS11"
+    if upper.endswith(".KQ"):
+        return "^KQ11"
+    return "^GSPC"
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def resolve_stock_name(resolved_ticker: str) -> str:
     upper = (resolved_ticker or "").strip().upper()
@@ -103,6 +112,57 @@ def fetch_ohlcv(ticker: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame
             last_err = f"{cand} 조회 오류: {exc}"
 
     return None, f"{last_err} (수동으로 .KS/.KQ를 지정하거나 직접 입력하세요)", clean
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def detect_market_regime(resolved_ticker: str) -> Dict[str, Any]:
+    bench = get_benchmark_ticker(resolved_ticker)
+    df, err, _ = fetch_ohlcv(bench, period="6mo")
+    if df is None or df.empty or len(df) < 25:
+        return {
+            "benchmark": bench,
+            "regime": "중립",
+            "distribution_days": 2,
+            "summary": err or "지수 데이터 부족으로 중립 기본값 적용",
+            "ok": False,
+        }
+
+    close = df["Close"]
+    vol = df["Volume"] if "Volume" in df.columns else pd.Series(0, index=df.index)
+
+    last_close = float(close.iloc[-1])
+    ma20 = float(close.rolling(20).mean().iloc[-1]) if len(close) >= 20 else last_close
+    ma50 = float(close.rolling(50).mean().iloc[-1]) if len(close) >= 50 else ma20
+
+    # 최근 25거래일 분배일 근사: 전일 대비 하락 + 거래량 증가
+    recent_close = close.iloc[-26:]
+    recent_vol = vol.iloc[-26:]
+    price_down = recent_close.diff() < 0
+    vol_up = recent_vol.diff() > 0
+    dist_raw = int((price_down & vol_up).tail(25).sum())
+    dist_days = max(0, min(10, dist_raw))
+
+    above_20 = last_close >= ma20
+    above_50 = last_close >= ma50
+
+    if above_20 and above_50 and dist_days < 5:
+        regime = "밀물"
+    elif (not above_50) or (not above_20 and dist_days >= 5):
+        regime = "썰물"
+    else:
+        regime = "중립"
+
+    summary = (
+        f"{bench} 종가 {last_close:,.2f} | 20MA {ma20:,.2f} · 50MA {ma50:,.2f} | "
+        f"25일 분배일 {dist_raw}일(표시 {dist_days})"
+    )
+    return {
+        "benchmark": bench,
+        "regime": regime,
+        "distribution_days": dist_days,
+        "summary": summary,
+        "ok": True,
+    }
 
 
 def compute_ratchet_floor(entry: float, high: float, enabled: bool) -> Optional[float]:
@@ -407,8 +467,31 @@ with st.sidebar:
     narrative_status = st.selectbox("내러티브 상태", ["유지", "주의", "붕괴", "무효"], index=0)
 
     st.header("2. 시장 조류 (M)")
-    regime = st.selectbox("레짐", ["밀물", "중립", "썰물"], index=0)
-    distribution_days = st.slider("25일 분배일 누적", 0, 10, 2)
+    auto_regime_on = st.checkbox("지수 기반 자동 판정", value=True)
+    regime_info = detect_market_regime(resolved_ticker) if auto_regime_on else {
+        "benchmark": get_benchmark_ticker(resolved_ticker),
+        "regime": "밀물",
+        "distribution_days": 2,
+        "summary": "자동 판정 꺼짐 (수동 모드)",
+        "ok": False,
+    }
+    st.caption(regime_info["summary"])
+
+    regime_options = ["밀물", "중립", "썰물"]
+    auto_regime_idx = regime_options.index(regime_info["regime"]) if regime_info["regime"] in regime_options else 0
+    regime = st.selectbox(
+        "레짐",
+        regime_options,
+        index=auto_regime_idx,
+        key=f"regime_{resolved_ticker}_{regime_info['regime']}",
+    )
+    distribution_days = st.slider(
+        "25일 분배일 누적",
+        0,
+        10,
+        int(regime_info["distribution_days"]),
+        key=f"dist_{resolved_ticker}_{regime_info['distribution_days']}",
+    )
     loss_streak = st.number_input("연속 손절 횟수", min_value=0, max_value=10, value=0)
 
     st.header("3. 유예 / 상태 제어")
@@ -449,7 +532,7 @@ ma50_val = float(df_ohlcv["Close"].rolling(50).mean().iloc[-1]) if df_ohlcv is n
 ma200_val = float(df_ohlcv["Close"].rolling(200).mean().iloc[-1]) if df_ohlcv is not None and len(df_ohlcv) >= 200 else None
 
 k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("시장 조류", f"{regime}", f"분배일 {distribution_days}")
+k1.metric("시장 조류", f"{regime}", f"{regime_info['benchmark']} · 분배 {distribution_days}")
 k2.metric("현재가", f"{current_price:,.2f}", f"{pnl_pct:+.1f}%")
 k3.metric("최고가", f"{high_price:,.2f}", f"{dd_high_pct:+.1f}%")
 k4.metric("잠금 바닥선", f"{ratchet_floor:,.2f}" if ratchet_floor else "미설정", "Ratchet Floor")
@@ -466,6 +549,8 @@ with col_btn2:
 payload = {
     "ticker": resolved_ticker,
     "stock_name": stock_name,
+    "benchmark": regime_info["benchmark"],
+    "auto_regime": regime_info["regime"],
     "entry_price": entry_price,
     "current_price": current_price,
     "high_price": high_price,
