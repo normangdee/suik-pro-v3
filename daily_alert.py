@@ -82,36 +82,6 @@ def _fetch_1y_dataframe(raw_ticker: str, market_hint: str = "") -> tuple[str | N
     return None, False, pd.DataFrame()
 
 
-def _score_stars_and_grade(hits: dict[int, bool], tide: str = "flood") -> tuple[int, int, str]:
-    star_count = sum(STAR_WEIGHTS[k] for k, active in hits.items() if active)
-    max_stars = sum(STAR_WEIGHTS.values())  # 12
-
-    shift = -1 if tide == "ebb_danger" else 0
-    warn_min = max(1, 3 + shift)
-    danger_min = max(2, 6 + shift)
-
-    if star_count >= danger_min:
-        grade = "위험"
-    elif star_count >= warn_min:
-        grade = "경고"
-    else:
-        grade = "안전"
-    return star_count, max_stars, grade
-
-
-def decide_action(star_count: int, grade: str, hits: dict[int, bool], tide: str = "flood") -> str:
-    hit_strong = bool(hits.get(6) or hits.get(7))
-    is_ebb_danger = tide == "ebb_danger"
-
-    if grade == "위험" or (is_ebb_danger and star_count >= 5):
-        return "전량 매도"
-    if hit_strong:
-        return "30~50% 매도"
-    if grade == "경고":
-        return "20~30% 매도"
-    return "보유"
-
-
 def _format_dt(idx_val) -> str:
     return idx_val.strftime("%Y-%m-%d") if hasattr(idx_val, "strftime") else str(idx_val)
 
@@ -156,6 +126,53 @@ def compute_midterm_context(df: pd.DataFrame) -> dict:
     }
 
 
+def _score_stars_and_grade(
+    hits: dict[int, bool],
+    tide: str = "flood",
+    context: dict | None = None,
+) -> tuple[int, int, str]:
+    star_count = sum(STAR_WEIGHTS[k] for k, active in hits.items() if active)
+    max_stars = sum(STAR_WEIGHTS.values())  # 12
+
+    shift = -1 if tide == "ebb_danger" else 0
+    warn_min = max(1, 3 + shift)
+    danger_min = max(2, 6 + shift)
+
+    ctx = context or {}
+    trend = ctx.get("trend_1_3m")
+    dd_3m = ctx.get("dd_3m_pct")
+
+    if star_count >= danger_min or (dd_3m is not None and dd_3m <= -35.0 and tide in {"ebb_danger", "ebb_caution"}):
+        grade = "위험"
+    elif star_count >= warn_min or trend == "중기하락":
+        grade = "경고"
+    else:
+        grade = "안전"
+    return star_count, max_stars, grade
+
+
+def decide_action(
+    star_count: int,
+    grade: str,
+    hits: dict[int, bool],
+    tide: str = "flood",
+    context: dict | None = None,
+) -> str:
+    hit_strong = bool(hits.get(6) or hits.get(7))
+    is_ebb_danger = tide == "ebb_danger"
+    ctx = context or {}
+    trend = ctx.get("trend_1_3m")
+    dd_3m = ctx.get("dd_3m_pct")
+
+    if grade == "위험" or (is_ebb_danger and star_count >= 5):
+        return "전량 매도"
+    if hit_strong:
+        return "30~50% 매도"
+    if grade == "경고" or trend == "중기하락" or (dd_3m is not None and dd_3m <= -25.0):
+        return "20~30% 매도"
+    return "보유"
+
+
 def compute_star_risk_8(
     df: pd.DataFrame,
     tide: str = "flood",
@@ -166,7 +183,7 @@ def compute_star_risk_8(
     context = compute_midterm_context(df)
 
     if df is None or df.empty or len(df) < 35:
-        star_count, max_stars, grade = _score_stars_and_grade(empty_hits, tide=tide)
+        star_count, max_stars, grade = _score_stars_and_grade(empty_hits, tide=tide, context=context)
         details = [{"num": k, "name": STAR_LABELS[k], "hit": False, "note": ""} for k in range(1, 9)]
         return {
             "hits": empty_hits,
@@ -175,7 +192,7 @@ def compute_star_risk_8(
             "max_stars": max_stars,
             "star_icons": "🟩" * 8,
             "grade": grade,
-            "action": decide_action(star_count, grade, empty_hits, tide=tide),
+            "action": decide_action(star_count, grade, empty_hits, tide=tide, context=context),
             "window_days": w,
             "context": context,
         }
@@ -249,9 +266,9 @@ def compute_star_risk_8(
     ma20_down_5d = bool(
         i >= 5 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 5]) and ma20.iloc[i] < ma20.iloc[i - 5]
     )
-    below_ma20_days = int(
-        (close.iloc[max(0, i - 4) : i + 1] < ma20.iloc[max(0, i - 4) : i + 1]).sum()
-    )
+    win_slice = slice(max(0, i - 4), i + 1)
+    valid_ma = ma20.iloc[win_slice].notna() & close.iloc[win_slice].notna()
+    below_ma20_days = int((close.iloc[win_slice][valid_ma] < ma20.iloc[win_slice][valid_ma]).sum())
     s5 = bool(ma20_down_3d or (ma20_down_5d and below_ma20_days >= 3))
 
     # 6. 이탈·반등실패·거래량 (확장창, 별 3개 가중치)
@@ -294,15 +311,21 @@ def compute_star_risk_8(
     s8 = bool(s1 and (vol_down_3d or vol_below_ma20))
 
     hits = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8}
-    star_count, max_stars, grade = _score_stars_and_grade(hits, tide=tide)
-    action = decide_action(star_count, grade, hits, tide=tide)
+    star_count, max_stars, grade = _score_stars_and_grade(hits, tide=tide, context=context)
+    action = decide_action(star_count, grade, hits, tide=tide, context=context)
+
+    ma20_note = f"{below_ma20_days}/5일 하회"
+    if ma20_down_3d:
+        ma20_note += ", 3일선↓"
+    if ma20_down_5d:
+        ma20_note += ", 5일선↓"
 
     notes = {
         1: "3일 상승+MACD↓" if s1 else "",
         2: f"{disp_val:+.1f}%" if pd.notna(disp_20.iloc[i]) else "",
         3: f"min {sig_min:.2f}σ" if not sig_win.empty else "",
         4: hit_4_note,
-        5: f"{below_ma20_days}/5일 하회" if s5 else "",
+        5: ma20_note if s5 else f"{below_ma20_days}/5일 하회",
         6: hit_6_note,
         7: hit_7_note,
         8: "거래량 둔화+MACD↓" if s8 else "",
