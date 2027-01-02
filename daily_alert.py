@@ -20,6 +20,7 @@ DEFAULT_WINDOW_DAYS = 5  # 최근 5거래일 기준
 DEFAULT_INCLUDE_ALL = True  # 이상 없어도 매일 전체 리포트 메일 발송
 STALE_WARN_DAYS = 5
 ALERT_GRADES = {"경고", "위험"}
+GRADE_ORDER = {"위험": 0, "경고": 1, "안전": 2}
 
 STAR_WEIGHTS = {
     1: 2,  # 주가 상승 중 MACD 하락
@@ -53,6 +54,30 @@ KR_NAME_MAP = {
     "051160": "지어소프트",
     "486990": "노타",
     "300080": "플리토",
+    "028050": "삼성E&A",
+    "011200": "HMM",
+    "150900": "파수AI",
+    "263860": "지니언스",
+}
+
+US_NAME_MAP = {
+    "SGOV": "SGOV (iShares 0-3 Month Treasury Bond ETF)",
+    "VCEL": "베리셀",
+    "WELL": "웰타워",
+    "IBB": "IBB (iShares Biotechnology ETF)",
+    "REGN": "리제네론 파마슈티컬스",
+    "SNY": "사노피 ADR",
+    "ONC": "비원 메디슨스 ADR",
+    "A": "애질런트 테크놀로지스",
+    "BUG": "BUG (Global X Cybersecurity ETF)",
+    "PANW": "팔로 알토 네트웍스",
+    "ATEN": "A10 네트웍스",
+    "BB": "블랙베리",
+    "FFIV": "F5",
+    "FTNT": "포티넷",
+    "ANET": "아리스타 네트웍스",
+    "OKTA": "옥타",
+    "RBRK": "루브릭",
 }
 
 _NAME_LOOKUP_CACHE: dict[str, str] = {}
@@ -105,8 +130,25 @@ def _lookup_kr_name(ticker: str, fallback_name: str = "") -> str:
     return raw
 
 
+def _lookup_name(ticker: str, fallback_name: str = "") -> str:
+    if fallback_name:
+        return fallback_name.strip()
+
+    raw = str(ticker or "").strip()
+    upper = raw.upper()
+
+    if upper in US_NAME_MAP:
+        return US_NAME_MAP[upper]
+
+    code = _normalize_kr_code(raw)
+    if code in KR_NAME_MAP:
+        return KR_NAME_MAP[code]
+
+    return _lookup_kr_name(raw, fallback_name="")
+
+
 def _format_display_label(ticker: str, name: str | None = None) -> str:
-    resolved = _lookup_kr_name(ticker, fallback_name=name or "")
+    resolved = _lookup_name(ticker, fallback_name=name or "")
     if resolved and resolved != ticker:
         return f"{resolved}({ticker})"
     return ticker
@@ -474,7 +516,7 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
                 "error": "데이터 부족/조회 실패",
             }
 
-        resolved_name = _lookup_kr_name(ticker, fallback_name=csv_name)
+        resolved_name = _lookup_name(ticker, fallback_name=csv_name)
         label = _format_display_label(ticker, resolved_name)
 
         guard = compute_freshness_and_split_guard(df, run_date_str=run_date_str)
@@ -536,13 +578,22 @@ def build_alert_message(
     ok_results = [r for r in results if r.get("ok")]
     errors = [r for r in results if not r.get("ok")]
 
-    danger_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "위험"]
-    warn_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "경고"]
-    safe_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "안전"]
+    ok_sorted = sorted(
+        ok_results,
+        key=lambda r: (
+            GRADE_ORDER.get(r.get("grade", "안전"), 9),
+            -(r.get("star_count") or 0),
+            r.get("label") or r["ticker"],
+        ),
+    )
+
+    danger_labels = [r.get("label") or r["ticker"] for r in ok_sorted if r.get("grade") == "위험"]
+    warn_labels = [r.get("label") or r["ticker"] for r in ok_sorted if r.get("grade") == "경고"]
+    safe_labels = [r.get("label") or r["ticker"] for r in ok_sorted if r.get("grade") == "안전"]
     error_labels = [e.get("label") or e["ticker"] for e in errors]
 
-    flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
-    targets = ok_results if include_all else flagged
+    flagged = [r for r in ok_sorted if r.get("grade") in ALERT_GRADES]
+    targets = ok_sorted if include_all else flagged
 
     subject = (
         f"[suik-pro-v3 최근 {window}거래일 리포트] {run_date} | "
