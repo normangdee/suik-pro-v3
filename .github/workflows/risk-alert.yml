@@ -18,7 +18,12 @@ jobs:
         run: python -m pip install --upgrade pip && pip install pandas numpy yfinance requests streamlit plotly
       - name: Run daily risk alert
         env:
-          GMAIL_USER: ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ALERT_INCLUDE_ALL: "1"
+          DRY_RUN: "0"
+          SMTP_HOST: smtp.gmail.com
+          SMTP_PORT: "587"
+          ALERT_FROM: ${{ secrets.GMAIL_USER }}
+          SMTP_USER: ${{ secrets.GMAIL_USER }}
+          ALERT_PASS: ${{ secrets.MAIL_APP_PASSWORD }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
         run: python daily_alert.py
