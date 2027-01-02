@@ -1,28 +1,70 @@
-ticker,market,buy_price
-SGOV,US,100.46
-VCEL,US,62.05
-028050.KS,KR,68200
-011200.KS,KR,24550
-150900.KS,KR,13410
-263860.KS,KR,94300
-WELL,US,257.01
-IBB,US,217.15
-REGN,US,1026.73
-SNY,US,53.22
-ONC,US,457.86
-A,US,182.35
-BUG,US,65.17
-PANW,US,514.17
-ATEN,US,47.98
-BB,US,14.34
-FFIV,US,466.28
-FTNT,US,213.67
-ANET,US,228.02
-OKTA,US,248.97
-RBRK,US,167.97
+ticker,name,market,buy_price
+SGOV,SGOV (iShares 0-3 Month Treasury Bond ETF),US,100.46
+VCEL,베리셀,US,62.05
+028050.KS,삼성E&A,KR,68200
+011200.KS,HMM,KR,24550
+150900.KS,파수AI,KR,13410
+263860.KS,지니언스,KR,94300
+WELL,웰타워,US,257.01
+IBB,IBB (iShares Biotechnology ETF),US,217.15
+REGN,리제네론 파마슈티컬스,US,1026.73
+SNY,사노피 ADR,US,53.22
+ONC,비원 메디슨스 ADR,US,457.86
+A,애질런트 테크놀로지스,US,182.35
+BUG,BUG (Global X Cybersecurity ETF),US,65.17
+PANW,팔로 알토 네트웍스,US,514.17
+ATEN,A10 네트웍스,US,47.98
+BB,블랙베리,US,14.34
+FFIV,F5,US,466.28
+FTNT,포티넷,US,213.67
+ANET,아리스타 네트웍스,US,228.02
+OKTA,옥타,US,248.97
+RBRK,루브릭,US,167.97
 ```[cite: 3, 4]
 
-### 반영 전 확인 포인트
-* **한국 종목명 매핑(`KR_NAME_MAP`):** `028050`(삼성E&A), `011200`(HMM), `150900`(파수AI), `263860`(지니언스)도 자동 변환되게 `KR_NAME_MAP`에 넣어 두면 조회 실패 시에도 종목명이 유지됩니다[cite: 3].
-* **시장 구분 확인:** `150900`(파수AI)과 `263860`(지니언스)은 yfinance 조회 시 `.KQ`로 시도해야 할 수 있으니, 로그에서 `[조회 실패]`가 뜨면 접미사를 바꿔 확인해 보세요[cite: 3].
-* **가격 기준:** 화면의 금액이 매수가가 아니라 현재가 기준이라면 실제 매수가로 교체하거나 비워 두는 편이 손익률 왜곡을 막는 데 좋습니다[cite: 3, 4].
+### 2. `daily_alert.py`에 넣을 미국 기업명 매핑(`US_NAME_MAP`)
+`KR_NAME_MAP` 바로 아래에 아래 딕셔너리를 추가하고, `_lookup_name(ticker, fallback_name)`에서 한국(`KR_NAME_MAP`)과 미국(`US_NAME_MAP`)을 함께 조회하도록 바꾸면 됩니다.
+
+```python
+US_NAME_MAP = {
+    "SGOV": "SGOV (iShares 0-3 Month Treasury Bond ETF)",
+    "VCEL": "베리셀",
+    "WELL": "웰타워",
+    "IBB": "IBB (iShares Biotechnology ETF)",
+    "REGN": "리제네론 파마슈티컬스",
+    "SNY": "사노피 ADR",
+    "ONC": "비원 메디슨스 ADR",
+    "A": "애질런트 테크놀로지스",
+    "BUG": "BUG (Global X Cybersecurity ETF)",
+    "PANW": "팔로 알토 네트웍스",
+    "ATEN": "A10 네트웍스",
+    "BB": "블랙베리",
+    "FFIV": "F5",
+    "FTNT": "포티넷",
+    "ANET": "아리스타 네트웍스",
+    "OKTA": "옥타",
+    "RBRK": "루브릭",
+}
+```[cite: 3, 4]
+
+```python
+def _lookup_name(ticker: str, fallback_name: str = "") -> str:
+    if fallback_name:
+        return fallback_name.strip()
+
+    raw = str(ticker or "").strip()
+    upper = raw.upper()
+
+    if upper in US_NAME_MAP:
+        return US_NAME_MAP[upper]
+
+    code = _normalize_kr_code(raw)
+    if code in KR_NAME_MAP:
+        return KR_NAME_MAP[code]
+
+    return _lookup_kr_name(raw, fallback_name="")
+```[cite: 3, 4]
+
+### 확인 포인트
+* `evaluate_ticker_1y`와 `build_alert_message`에서 이미 `label = _format_display_label(ticker, resolved_name)`을 쓰므로, `resolved_name`을 `_lookup_name`으로만 바꾸면 메일 첫머리(`위험: ...`, `경고: ...`, `안전: ...`)와 상세 헤딩 모두 `기업명(티커)` 형태로 나옵니다.
+* `0039P0`(매드업)처럼 앞선 목록에 있던 종목이나 `150900`/`263860`의 `.KQ`/`.KS` 여부는 실제 야후 파이낸스 조회 결과에 맞춰 한 번만 확인해 두시면 됩니다.
