@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
@@ -44,6 +45,75 @@ STAR_LABELS = {
     9: "20일선·60일선·20주선 동시 하향",
 }
 
+KR_NAME_MAP = {
+    "178320": "서진시스템",
+    "000250": "삼천당제약",
+    "247540": "에코프로비엠",
+    "0039P0": "매드업",
+    "051160": "지어소프트",
+    "486990": "노타",
+    "300080": "플리토",
+}
+
+_NAME_LOOKUP_CACHE: dict[str, str] = {}
+
+
+def _normalize_kr_code(ticker: str) -> str:
+    code = re.sub(r"\.(KS|KQ|KN)$", "", str(ticker or "").strip().upper())
+    return code
+
+
+def _lookup_kr_name(ticker: str, fallback_name: str = "") -> str:
+    if fallback_name:
+        return fallback_name.strip()
+
+    raw = str(ticker or "").strip()
+    code = _normalize_kr_code(raw)
+    is_kr_like = bool(re.fullmatch(r"[0-9A-Z]{6}", code)) and (
+        raw.upper().endswith((".KS", ".KQ", ".KN")) or code.isdigit() or code in KR_NAME_MAP
+    )
+    if not is_kr_like:
+        return raw
+
+    if code in KR_NAME_MAP:
+        return KR_NAME_MAP[code]
+    if code in _NAME_LOOKUP_CACHE:
+        return _NAME_LOOKUP_CACHE[code]
+
+    # 1) pykrx 시도
+    try:
+        from pykrx import stock as krx_stock  # type: ignore
+
+        name = krx_stock.get_market_ticker_name(code)
+        if name:
+            _NAME_LOOKUP_CACHE[code] = str(name).strip()
+            return _NAME_LOOKUP_CACHE[code]
+    except Exception:
+        pass
+
+    # 2) yfinance shortName/longName 시도
+    try:
+        import yfinance as yf  # type: ignore
+
+        yf_ticker = raw if "." in raw else f"{code}.KQ"
+        info = yf.Ticker(yf_ticker).info or {}
+        name = info.get("shortName") or info.get("longName") or ""
+        if name:
+            _NAME_LOOKUP_CACHE[code] = str(name).strip()
+            return _NAME_LOOKUP_CACHE[code]
+    except Exception:
+        pass
+
+    _NAME_LOOKUP_CACHE[code] = raw
+    return raw
+
+
+def _format_display_label(ticker: str, name: str | None = None) -> str:
+    resolved = _lookup_kr_name(ticker, fallback_name=name or "")
+    if resolved and resolved != ticker:
+        return f"{resolved}({ticker})"
+    return ticker
+
 
 def load_portfolio(csv_path: Path = PORTFOLIO_PATH) -> list[dict]:
     if not csv_path.exists():
@@ -56,6 +126,7 @@ def load_portfolio(csv_path: Path = PORTFOLIO_PATH) -> list[dict]:
             ticker = (row.get("ticker") or row.get("symbol") or "").strip()
             if not ticker:
                 continue
+            name = (row.get("name") or row.get("종목명") or "").strip()
             market_hint = (row.get("market") or "").strip()
             buy_price_raw = (row.get("buy_price") or "").strip()
             try:
@@ -65,6 +136,7 @@ def load_portfolio(csv_path: Path = PORTFOLIO_PATH) -> list[dict]:
             items.append(
                 {
                     "ticker": ticker,
+                    "name": name,
                     "market": market_hint,
                     "buy_price": buy_price,
                 }
@@ -185,7 +257,6 @@ def _compute_weekly_ma20_down(df: pd.DataFrame) -> tuple[bool, str]:
 
 
 def _score_stars_exclusive(hits: dict[int, bool], tide: str = "flood") -> tuple[int, int, str, str]:
-    # ④·⑥과 ⑤·⑨는 각각 큰 쪽 하나만 반영
     star_1 = STAR_WEIGHTS[1] if hits.get(1) else 0
     star_2 = STAR_WEIGHTS[2] if hits.get(2) else 0
     star_3 = STAR_WEIGHTS[3] if hits.get(3) else 0
@@ -209,7 +280,7 @@ def _score_stars_exclusive(hits: dict[int, bool], tide: str = "flood") -> tuple[
         + STAR_WEIGHTS[7]
         + STAR_WEIGHTS[8]
         + max(STAR_WEIGHTS[5], STAR_WEIGHTS[9])
-    )  # 25
+    )
 
     danger_min = 5 if tide == "ebb_danger" else 6
     warn_min = 3
@@ -280,7 +351,6 @@ def compute_star_risk(
     start = max(2, i - w + 1)
     look_w = min(i, w)
 
-    # 1. 주가 상승 중 MACD 하락 (최근 5거래일 가능 범위 내)
     s1 = bool(
         look_w >= 1
         and close.iloc[i] > close.iloc[i - look_w]
@@ -289,16 +359,13 @@ def compute_star_risk(
         and macd.iloc[i] < macd.iloc[i - look_w]
     )
 
-    # 2. 20일선 이격도 과열 (+15.0% 이상)
     disp_val = float(disp_20.iloc[i]) if pd.notna(disp_20.iloc[i]) else 0.0
     s2 = bool(pd.notna(disp_20.iloc[i]) and disp_val >= 15.0)
 
-    # 3. 시그마 과도 음수 (확장창 내 Z-score <= -2.0σ)
     sig_win = sigma_20.iloc[start : i + 1].dropna()
     sig_min = float(sig_win.min()) if not sig_win.empty else 0.0
     s3 = bool(not sig_win.empty and sig_min <= -2.0)
 
-    # 4. 20일선 이탈 + 거래량 증가
     s4 = False
     hit_4_note = ""
     for k in range(start, i + 1):
@@ -314,7 +381,6 @@ def compute_star_risk(
             hit_4_note = f"{_format_dt(d.index[k])}, vol {vr:.2f}x"
             break
 
-    # 5. 20일선 하락 전환 (5거래일 MA20 하락 + 최근 5일 중 3일 이상 하회)
     ma20_down_5d = bool(
         i >= 5 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 5]) and ma20.iloc[i] < ma20.iloc[i - 5]
     )
@@ -323,7 +389,6 @@ def compute_star_risk(
     below_ma20_days = int((close.iloc[win_slice][valid_ma] < ma20.iloc[win_slice][valid_ma]).sum())
     s5 = bool(ma20_down_5d and below_ma20_days >= 3)
 
-    # 6. 이탈·반등실패·거래량
     s6 = False
     hit_6_note = ""
     for k in range(max(2, start), i + 1):
@@ -342,7 +407,6 @@ def compute_star_risk(
             hit_6_note = f"{_format_dt(d.index[k])}, vol {vr:.2f}x"
             break
 
-    # 7. 폭발거래량·윗꼬리·약세·하락
     s7 = False
     hit_7_note = ""
     for k in range(max(1, start), i + 1):
@@ -355,14 +419,12 @@ def compute_star_risk(
             hit_7_note = f"{_format_dt(d.index[k])}, vol {vr_prev:.2f}x"
             break
 
-    # 8. 가격 상승 + 거래량 감소 + MACD 하락
     vol_down_w = bool(
         look_w >= 1 and pd.notna(vol.iloc[i]) and pd.notna(vol.iloc[i - look_w]) and vol.iloc[i] < vol.iloc[i - look_w]
     )
     vol_below_ma20 = bool(pd.notna(vol_ma20.iloc[i]) and vol.iloc[i] < vol_ma20.iloc[i])
     s8 = bool(s1 and (vol_down_w or vol_below_ma20))
 
-    # 9. 20일선·60일선·20주선 동시 하향
     ma20_down_w = bool(i >= 5 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 5]) and ma20.iloc[i] < ma20.iloc[i - 5])
     ma60_down_w = bool(
         len(d) >= 65 and pd.notna(ma60.iloc[i]) and pd.notna(ma60.iloc[i - 5]) and ma60.iloc[i] < ma60.iloc[i - 5]
@@ -385,10 +447,7 @@ def compute_star_risk(
         8: "거래량 둔화+MACD↓" if s8 else "",
         9: f"20d↓={ma20_down_w}, 60d↓={ma60_down_w}, {w20_note}",
     }
-    details = [
-        {"num": k, "name": STAR_LABELS[k], "hit": hits[k], "note": notes[k]}
-        for k in range(1, 10)
-    ]
+    details = [{"num": k, "name": STAR_LABELS[k], "hit": hits[k], "note": notes[k]} for k in range(1, 10)]
 
     return {
         "hits": hits,
@@ -404,13 +463,22 @@ def compute_star_risk(
 
 def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WINDOW_DAYS) -> dict:
     raw_ticker = item["ticker"]
+    csv_name = item.get("name", "")
     market_hint = item.get("market", "")
     buy_price = item.get("buy_price")
 
     try:
         ticker, is_kr, df = _fetch_1y_dataframe(raw_ticker, market_hint=market_hint)
         if df.empty or ticker is None:
-            return {"ticker": raw_ticker, "ok": False, "error": "데이터 부족/조회 실패"}
+            return {
+                "ticker": raw_ticker,
+                "label": _format_display_label(raw_ticker, csv_name),
+                "ok": False,
+                "error": "데이터 부족/조회 실패",
+            }
+
+        resolved_name = _lookup_kr_name(ticker, fallback_name=csv_name)
+        label = _format_display_label(ticker, resolved_name)
 
         guard = compute_freshness_and_split_guard(df, run_date_str=run_date_str)
         try:
@@ -425,6 +493,8 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
 
         return {
             "ticker": ticker,
+            "name": resolved_name,
+            "label": label,
             "ok": True,
             "close": last_close,
             "pnl_pct": pnl_pct,
@@ -439,7 +509,12 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
             "context": star_res["context"],
         }
     except Exception as exc:
-        return {"ticker": raw_ticker, "ok": False, "error": str(exc)[:120]}
+        return {
+            "ticker": raw_ticker,
+            "label": _format_display_label(raw_ticker, csv_name),
+            "ok": False,
+            "error": str(exc)[:120],
+        }
 
 
 def _format_detail_line(d: dict, hits: dict[int, bool]) -> str:
@@ -450,7 +525,7 @@ def _format_detail_line(d: dict, hits: dict[int, bool]) -> str:
     elif num == 5 and hits.get(9):
         icon = "⬜"
     else:
-        icon = ("★" * STAR_WEIGHTS[num]) if hit else "🟩"
+        icon = ("🟥" * STAR_WEIGHTS[num]) if hit else "🟩"
     note = f" ({d['note']})" if d.get("note") else ""
     return f"  {icon} {num}. {d['name']}{note}"
 
@@ -464,36 +539,37 @@ def build_alert_message(
     ok_results = [r for r in results if r.get("ok")]
     errors = [r for r in results if not r.get("ok")]
 
-    danger_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "위험"]
-    warn_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "경고"]
-    safe_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "안전"]
-    error_tickers = [e["ticker"] for e in errors]
+    danger_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "위험"]
+    warn_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "경고"]
+    safe_labels = [r.get("label") or r["ticker"] for r in ok_results if r.get("grade") == "안전"]
+    error_labels = [e.get("label") or e["ticker"] for e in errors]
 
     flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
     targets = ok_results if include_all else flagged
 
     subject = (
         f"[suik-pro-v3 최근 {window}거래일 리포트] {run_date} | "
-        f"위험 {len(danger_tickers)} · 경고 {len(warn_tickers)} · 안전 {len(safe_tickers)}"
-        + (f" · 오류 {len(error_tickers)}" if error_tickers else "")
+        f"위험 {len(danger_labels)} · 경고 {len(warn_labels)} · 안전 {len(safe_labels)}"
+        + (f" · 오류 {len(error_labels)}" if error_labels else "")
     )
 
     header_lines = [
-        f"위험: {', '.join(danger_tickers) if danger_tickers else '없음'}",
-        f"경고: {', '.join(warn_tickers) if warn_tickers else '없음'}",
-        f"안전: {', '.join(safe_tickers) if safe_tickers else '없음'}",
+        f"위험: {', '.join(danger_labels) if danger_labels else '없음'}",
+        f"경고: {', '.join(warn_labels) if warn_labels else '없음'}",
+        f"안전: {', '.join(safe_labels) if safe_labels else '없음'}",
     ]
-    if error_tickers:
-        header_lines.append(f"오류: {', '.join(error_tickers)}")
+    if error_labels:
+        header_lines.append(f"오류: {', '.join(error_labels)}")
 
     lines = header_lines + [
         "",
         f"점검 기준: 최근 {window}거래일 / 0~2별 관찰, 3~5별 주의(비중·손절선 점검), 6별+ 실제 매도 검토",
-        f"요약: 성공 {len(ok_results)} · 오류 {len(errors)} (위험 {len(danger_tickers)}, 경고 {len(warn_tickers)}, 안전 {len(safe_tickers)})",
+        f"요약: 성공 {len(ok_results)} · 오류 {len(errors)} (위험 {len(danger_labels)}, 경고 {len(warn_labels)}, 안전 {len(safe_labels)})",
         "",
     ]
 
     for r in targets:
+        label = r.get("label") or r["ticker"]
         pnl_str = f"{r['pnl_pct']:+.2f}%" if r.get("pnl_pct") is not None else "N/A"
         ctx = r.get("context") or {}
         guard = r.get("guard") or {}
@@ -506,7 +582,7 @@ def build_alert_message(
             guard_note += f" [가드: {guard['anomaly']}]"
 
         lines.append(
-            f"[{r['ticker']}] {r['grade']} ({r['star_count']}/{r['max_stars']}별) | "
+            f"[{label}] {r['grade']} ({r['star_count']}/{r['max_stars']}🟥) | "
             f"행동: {r['action']} | tide={r['tide']} | 종가={r['close']:.2f} | 손익={pnl_str}{guard_note}"
         )
         lines.append(f"  중기맥락: {ctx.get('trend_1_3m', 'N/A')} (1W {r1w}, 1M {r1m}, 3M {r3m}, 3M고점대비 {dd3m})")
@@ -518,7 +594,8 @@ def build_alert_message(
     if errors:
         lines.append(f"[조회 실패 {len(errors)}건 — 격리 보고]")
         for e in errors:
-            lines.append(f"- {e['ticker']}: {e.get('error', '오류')}")
+            label = e.get("label") or e["ticker"]
+            lines.append(f"- {label}: {e.get('error', '오류')}")
 
     return subject, "\n".join(lines).strip()
 
@@ -569,13 +646,13 @@ def main() -> None:
             hits_str = ",".join(active_nums) if active_nums else "-"
             guard = res.get("guard") or {}
             print(
-                f"[CHECK] {res['ticker']} | as_of={guard.get('as_of')} | tide={res['tide']} | "
+                f"[CHECK] {res.get('label') or res['ticker']} | as_of={guard.get('as_of')} | tide={res['tide']} | "
                 f"{res['grade']}({res['star_count']}/{res['max_stars']}) | "
                 f"action={res['action']} | hits={hits_str}"
                 + (f" | guard={guard['anomaly']}" if guard.get("anomaly") else "")
             )
         else:
-            print(f"[CHECK] {res['ticker']} | ERROR={res.get('error')}")
+            print(f"[CHECK] {res.get('label') or res['ticker']} | ERROR={res.get('error')}")
 
     ok_results = [r for r in results if r.get("ok")]
     flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
@@ -593,5 +670,4 @@ def main() -> None:
     send_email(subject, body)
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__
