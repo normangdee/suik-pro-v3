@@ -16,6 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PORTFOLIO_PATH = BASE_DIR / "portfolio.csv"
 
 DEFAULT_WINDOW_DAYS = 4  # 3~5거래일 범위 내 테스트 기본값
+DEFAULT_INCLUDE_ALL = True  # 이상 없어도 매일 전체 리포트 메일 발송
 ALERT_GRADES = {"경고", "위험"}
 
 STAR_WEIGHTS = {
@@ -115,6 +116,46 @@ def _format_dt(idx_val) -> str:
     return idx_val.strftime("%Y-%m-%d") if hasattr(idx_val, "strftime") else str(idx_val)
 
 
+def compute_midterm_context(df: pd.DataFrame) -> dict:
+    if df is None or df.empty or len(df) < 25:
+        return {
+            "ret_1m_pct": None,
+            "ret_3m_pct": None,
+            "dd_3m_pct": None,
+            "trend_1_3m": "데이터부족",
+        }
+
+    close = df["Close"].sort_index().astype(float)
+    last_close = float(close.iloc[-1])
+
+    idx_1m = max(0, len(close) - 21)
+    idx_3m = max(0, len(close) - 63)
+
+    base_1m = float(close.iloc[idx_1m])
+    base_3m = float(close.iloc[idx_3m])
+    high_3m = float(close.iloc[idx_3m:].max())
+
+    ret_1m_pct = (last_close / base_1m - 1.0) * 100.0 if base_1m > 0 else None
+    ret_3m_pct = (last_close / base_3m - 1.0) * 100.0 if base_3m > 0 else None
+    dd_3m_pct = (last_close / high_3m - 1.0) * 100.0 if high_3m > 0 else None
+
+    if ret_3m_pct is not None and ret_3m_pct <= -15.0:
+        trend_1_3m = "중기하락"
+    elif ret_3m_pct is not None and ret_3m_pct >= 15.0 and (dd_3m_pct is not None and dd_3m_pct <= -8.0):
+        trend_1_3m = "고점조정"
+    elif ret_1m_pct is not None and ret_1m_pct < 0:
+        trend_1_3m = "단기약세"
+    else:
+        trend_1_3m = "중기유지"
+
+    return {
+        "ret_1m_pct": ret_1m_pct,
+        "ret_3m_pct": ret_3m_pct,
+        "dd_3m_pct": dd_3m_pct,
+        "trend_1_3m": trend_1_3m,
+    }
+
+
 def compute_star_risk_8(
     df: pd.DataFrame,
     tide: str = "flood",
@@ -122,6 +163,7 @@ def compute_star_risk_8(
 ) -> dict:
     w = max(3, min(5, int(window)))
     empty_hits = {k: False for k in range(1, 9)}
+    context = compute_midterm_context(df)
 
     if df is None or df.empty or len(df) < 35:
         star_count, max_stars, grade = _score_stars_and_grade(empty_hits, tide=tide)
@@ -135,6 +177,7 @@ def compute_star_risk_8(
             "grade": grade,
             "action": decide_action(star_count, grade, empty_hits, tide=tide),
             "window_days": w,
+            "context": context,
         }
 
     d = df.sort_index().copy()
@@ -280,6 +323,7 @@ def compute_star_risk_8(
         "grade": grade,
         "action": action,
         "window_days": w,
+        "context": context,
     }
 
 
@@ -312,6 +356,7 @@ def evaluate_ticker_1y(item: dict, window: int = DEFAULT_WINDOW_DAYS) -> dict:
         "star_icons": star_res["star_icons"],
         "grade": star_res["grade"],
         "action": star_res["action"],
+        "context": star_res["context"],
     }
 
 
@@ -328,25 +373,38 @@ def build_alert_message(
     results: list[dict],
     run_date: str,
     window: int,
-    include_all: bool = False,
+    include_all: bool = DEFAULT_INCLUDE_ALL,
 ) -> tuple[str, str]:
     ok_results = [r for r in results if r.get("ok")]
+    safe_cnt = sum(1 for r in ok_results if r.get("grade") == "안전")
+    warn_cnt = sum(1 for r in ok_results if r.get("grade") == "경고")
+    danger_cnt = sum(1 for r in ok_results if r.get("grade") == "위험")
     flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
     targets = ok_results if include_all else flagged
 
-    subject = f"[suik-pro-v3 빨간별 알림] {run_date} | 경고·위험 {len(flagged)}종목 (1y / {window}일창)"
+    subject = (
+        f"[suik-pro-v3 일일 리포트] {run_date} | "
+        f"안전 {safe_cnt} · 경고 {warn_cnt} · 위험 {danger_cnt} (1y / {window}일창)"
+    )
     lines = [
-        f"점검 기준: 1y 조회 / 최근 {window}거래일 확장창 / 8항목(6·7번 🟥🟥🟥 가중, 총 12별)",
-        f"알림 대상(경고·위험): {len(flagged)}개" + (" (전체 종목 포함)" if include_all else ""),
+        f"점검 기준: 1y 조회 / 중기(1~3개월) 맥락 병행 / 최근 {window}거래일 확장창 / 8항목(6·7번 🟥🟥🟥 가중, 총 12별)",
+        f"요약: 전체 {len(ok_results)}종목 (안전 {safe_cnt}, 경고 {warn_cnt}, 위험 {danger_cnt}) | 발송 모드: {'전체 일일 발송' if include_all else '경고·위험만 발송'}",
         "",
     ]
 
     for r in targets:
         pnl_str = f"{r['pnl_pct']:+.2f}%" if r.get("pnl_pct") is not None else "N/A"
+        ctx = r.get("context") or {}
+        r1m = f"{ctx['ret_1m_pct']:+.1f}%" if ctx.get("ret_1m_pct") is not None else "N/A"
+        r3m = f"{ctx['ret_3m_pct']:+.1f}%" if ctx.get("ret_3m_pct") is not None else "N/A"
+        dd3m = f"{ctx['dd_3m_pct']:+.1f}%" if ctx.get("dd_3m_pct") is not None else "N/A"
+        trend = ctx.get("trend_1_3m") or "N/A"
+
         lines.append(
             f"[{r['ticker']}] {r['grade']} ({r['star_count']}/{r['max_stars']}별) | "
             f"최종 결론: {r['action']} | tide={r['tide']} | 종가={r['close']:.2f} | 손익={pnl_str}"
         )
+        lines.append(f"  중기맥락: {trend} (1M {r1m}, 3M {r3m}, 3M고점대비 {dd3m})")
         for d in r.get("details") or []:
             lines.append(_format_detail_line(d))
         lines.append("")
@@ -388,7 +446,11 @@ def send_email(subject: str, body: str) -> None:
 def main() -> None:
     window = max(3, min(5, int(os.getenv("RISK_WINDOW_DAYS", str(DEFAULT_WINDOW_DAYS)))))
     dry_run = os.getenv("DRY_RUN", "0").strip() in {"1", "true", "TRUE", "yes"}
-    include_all = os.getenv("ALERT_INCLUDE_ALL", "0").strip() in {"1", "true", "TRUE", "yes"}
+    include_all_raw = os.getenv("ALERT_INCLUDE_ALL")
+    if include_all_raw is None or not include_all_raw.strip():
+        include_all = DEFAULT_INCLUDE_ALL
+    else:
+        include_all = include_all_raw.strip() in {"1", "true", "TRUE", "yes"}
 
     run_date = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
     portfolio = load_portfolio(PORTFOLIO_PATH)
@@ -400,19 +462,21 @@ def main() -> None:
         if res.get("ok"):
             active_nums = [str(k) for k, v in (res.get("hits") or {}).items() if v]
             hits_str = ",".join(active_nums) if active_nums else "-"
+            ctx = res.get("context") or {}
             print(
-                f"[CHECK] {res['ticker']} | tide={res['tide']} | "
+                f"[CHECK] {res['ticker']} | tide={res['tide']} | trend={ctx.get('trend_1_3m')} | "
                 f"{res['grade']}({res['star_count']}/{res['max_stars']}) | "
                 f"action={res['action']} | hits={hits_str}"
             )
         else:
             print(f"[CHECK] {res['ticker']} | ERROR={res.get('error')}")
 
-    flagged = [r for r in results if r.get("ok") and r.get("grade") in ALERT_GRADES]
+    ok_results = [r for r in results if r.get("ok")]
+    flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
     subject, body = build_alert_message(results, run_date=run_date, window=window, include_all=include_all)
 
-    if not flagged and not include_all:
-        print("[NO_ALERT] 경고·위험 등급 종목이 없어 메일을 발송하지 않습니다.")
+    if not ok_results and not flagged and not include_all:
+        print("[NO_ALERT] 발송 대상 종목이 없어 메일을 발송하지 않습니다.")
         return
 
     print("\n--- ALERT SUMMARY ---\n" + body)
