@@ -59,8 +59,7 @@ _NAME_LOOKUP_CACHE: dict[str, str] = {}
 
 
 def _normalize_kr_code(ticker: str) -> str:
-    code = re.sub(r"\.(KS|KQ|KN)$", "", str(ticker or "").strip().upper())
-    return code
+    return re.sub(r"\.(KS|KQ|KN)$", "", str(ticker or "").strip().upper())
 
 
 def _lookup_kr_name(ticker: str, fallback_name: str = "") -> str:
@@ -80,7 +79,6 @@ def _lookup_kr_name(ticker: str, fallback_name: str = "") -> str:
     if code in _NAME_LOOKUP_CACHE:
         return _NAME_LOOKUP_CACHE[code]
 
-    # 1) pykrx 시도
     try:
         from pykrx import stock as krx_stock  # type: ignore
 
@@ -91,7 +89,6 @@ def _lookup_kr_name(ticker: str, fallback_name: str = "") -> str:
     except Exception:
         pass
 
-    # 2) yfinance shortName/longName 시도
     try:
         import yfinance as yf  # type: ignore
 
@@ -670,4 +667,5 @@ def main() -> None:
     send_email(subject, body)
 
 
-if __name__ == "__
+if __name__ == "__main__":
+    main()
