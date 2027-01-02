@@ -25,7 +25,7 @@ STAR_WEIGHTS = {
     4: 1,
     5: 1,
     6: 3,  # 20일선 이탈 -> 다음날 반등 실패 + 거래량 증가 (강력 매도)
-    7: 1,
+    7: 3,  # 폭발거래량·윗꼬리·약세·하락 (강력 매도)
     8: 1,
 }
 
@@ -35,8 +35,8 @@ STAR_LABELS = {
     3: "시그마 과도 음수",
     4: "20일선 이탈 + 거래량 증가",
     5: "20일선 하락 전환",
-    6: "20일선 이탈·반등실패·거래량 (강력 매도)",
-    7: "폭발거래량·윗꼬리·약세·하락",
+    6: "이탈·반등실패·거래량 (강력 매도)",
+    7: "폭발거래량·윗꼬리·약세·하락 (강력 매도)",
     8: "가격 상승 + 거래량 감소 + MACD 하락",
 }
 
@@ -83,7 +83,7 @@ def _fetch_1y_dataframe(raw_ticker: str, market_hint: str = "") -> tuple[str | N
 
 def _score_stars_and_grade(hits: dict[int, bool], tide: str = "flood") -> tuple[int, int, str]:
     star_count = sum(STAR_WEIGHTS[k] for k, active in hits.items() if active)
-    max_stars = sum(STAR_WEIGHTS.values())  # 10
+    max_stars = sum(STAR_WEIGHTS.values())  # 12
 
     shift = -1 if tide == "ebb_danger" else 0
     warn_min = max(1, 3 + shift)
@@ -99,15 +99,15 @@ def _score_stars_and_grade(hits: dict[int, bool], tide: str = "flood") -> tuple[
 
 
 def decide_action(star_count: int, grade: str, hits: dict[int, bool], tide: str = "flood") -> str:
-    hit_6 = bool(hits.get(6))
+    hit_strong = bool(hits.get(6) or hits.get(7))
     is_ebb_danger = tide == "ebb_danger"
 
     if grade == "위험" or (is_ebb_danger and star_count >= 5):
         return "전량 매도"
-    if hit_6:
-        return "30~50% 매도 (강력 축소)"
+    if hit_strong:
+        return "30~50% 매도"
     if grade == "경고":
-        return "20~30% 매도 (일부 축소)"
+        return "20~30% 매도"
     return "보유"
 
 
@@ -211,7 +211,7 @@ def compute_star_risk_8(
     )
     s5 = bool(ma20_down_3d or (ma20_down_5d and below_ma20_days >= 3))
 
-    # 6. 20일선 이탈 -> 다음날 반등 실패 + 거래량 증가 (확장창, 별 3개 가중치)
+    # 6. 이탈·반등실패·거래량 (확장창, 별 3개 가중치)
     s6 = False
     hit_6_note = ""
     for k in range(max(2, start), i + 1):
@@ -230,7 +230,7 @@ def compute_star_risk_8(
             hit_6_note = f"{_format_dt(d.index[k])}, vol {vr:.2f}x"
             break
 
-    # 7. 폭발거래량·윗꼬리·약세·하락 (확장창)
+    # 7. 폭발거래량·윗꼬리·약세·하락 (확장창, 별 3개 가중치)
     s7 = False
     hit_7_note = ""
     for k in range(max(1, start), i + 1):
@@ -321,8 +321,7 @@ def _format_detail_line(d: dict) -> str:
     weight = STAR_WEIGHTS[num]
     icon = ("🟥" * weight) if hit else "🟩"
     note = f" ({d['note']})" if d.get("note") else ""
-    tag = " [강력매도]" if (num == 6 and hit) else ""
-    return f"  {icon} {num}. {d['name']}{tag}{note}"
+    return f"  {icon} {num}. {d['name']}{note}"
 
 
 def build_alert_message(
@@ -337,7 +336,7 @@ def build_alert_message(
 
     subject = f"[suik-pro-v3 빨간별 알림] {run_date} | 경고·위험 {len(flagged)}종목 (1y / {window}일창)"
     lines = [
-        f"점검 기준: 1y 조회 / 최근 {window}거래일 확장창 / 8항목(6번 🟥🟥🟥 가중, 총 10별)",
+        f"점검 기준: 1y 조회 / 최근 {window}거래일 확장창 / 8항목(6·7번 🟥🟥🟥 가중, 총 12별)",
         f"알림 대상(경고·위험): {len(flagged)}개" + (" (전체 종목 포함)" if include_all else ""),
         "",
     ]
