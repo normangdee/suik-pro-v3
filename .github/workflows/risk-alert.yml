@@ -2,7 +2,7 @@ name: Daily Risk Alert
 
 on:
   schedule:
-    # UTC 기준 09:00 = 한국시간(KST) 18:00 (원하는 마감 시간으로 조정 가능)
+    # UTC 09:00 = KST 18:00 (월~금)
     - cron: "0 9 * * 1-5"
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install pandas numpy yfinance
+        run: pip install pandas numpy yfinance requests streamlit
       - name: Run daily risk alert
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
