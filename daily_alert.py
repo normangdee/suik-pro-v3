@@ -15,32 +15,32 @@ from app import analyze_market_tide, fetch_stock_data
 BASE_DIR = Path(__file__).resolve().parent
 PORTFOLIO_PATH = BASE_DIR / "portfolio.csv"
 
-DEFAULT_WINDOW_DAYS = 5  # 최소 1주일(5거래일) 기준
+DEFAULT_WINDOW_DAYS = 5  # 최근 5거래일 기준
 DEFAULT_INCLUDE_ALL = True  # 이상 없어도 매일 전체 리포트 메일 발송
-STALE_WARN_DAYS = 5  # 마지막 봉 기준 경과일 경고 임계치
+STALE_WARN_DAYS = 5
 ALERT_GRADES = {"경고", "위험"}
 
 STAR_WEIGHTS = {
-    1: 1,
-    2: 1,
-    3: 1,
-    4: 1,
-    5: 1,
-    6: 3,  # 20일선 이탈 -> 다음날 반등 실패 + 거래량 증가 (강력 매도)
-    7: 3,  # 폭발거래량·윗꼬리·약세·하락 (강력 매도)
-    8: 1,
-    9: 2,  # 20일선·60일선·20주선 동시 하향 (1주일 추세 기준)
+    1: 1,  # 주가 상승 중 MACD 하락
+    2: 1,  # 20일선 이격 과열
+    3: 0,  # -2σ 급락 (별 없이 참고 표시)
+    4: 1,  # 20일선 이탈 + 거래량 증가 (⑥과 max 반영)
+    5: 1,  # 20일선 하락 전환 (⑨와 max 반영)
+    6: 3,  # 이탈 후 반등 실패 + 거래량 (④와 max 반영)
+    7: 3,  # 폭발 거래량 + 윗꼬리 + 하락
+    8: 1,  # ①에 거래량 감소까지 동반
+    9: 2,  # 20일선·60일선·20주선 동시 하향 (⑤와 max 반영)
 }
 
 STAR_LABELS = {
     1: "주가 상승 중 MACD 하락",
-    2: "20일선 이격도 과열",
-    3: "시그마 과도 음수",
+    2: "20일선 이격 과열",
+    3: "-2σ 급락 (참고)",
     4: "20일선 이탈 + 거래량 증가",
     5: "20일선 하락 전환",
-    6: "이탈·반등실패·거래량 (강력 매도)",
-    7: "폭발거래량·윗꼬리·약세·하락 (강력 매도)",
-    8: "가격 상승 + 거래량 감소 + MACD 하락",
+    6: "이탈 후 반등 실패 + 거래량",
+    7: "폭발 거래량 + 윗꼬리 + 하락",
+    8: "①에 거래량 감소까지 동반",
     9: "20일선·60일선·20주선 동시 하향",
 }
 
@@ -184,37 +184,35 @@ def _compute_weekly_ma20_down(df: pd.DataFrame) -> tuple[bool, str]:
     return is_down, f"20주선 {'↓' if is_down else '→/↑'}"
 
 
-def _score_stars_and_grade(hits: dict[int, bool], tide: str = "flood") -> tuple[int, int, str]:
-    star_count = sum(STAR_WEIGHTS[k] for k, active in hits.items() if active)
-    max_stars = sum(STAR_WEIGHTS.values())  # 14
+def _score_stars_11(hits: dict[int, bool], tide: str = "flood") -> tuple[int, int, str, str]:
+    # ④·⑥과 ⑤·⑨는 각각 큰 쪽 하나만 반영 (최대 11별)
+    star_1 = STAR_WEIGHTS[1] if hits.get(1) else 0
+    star_8 = STAR_WEIGHTS[8] if (hits.get(1) and hits.get(8)) else 0
+    star_2 = STAR_WEIGHTS[2] if hits.get(2) else 0
+    star_46 = STAR_WEIGHTS[6] if hits.get(6) else (STAR_WEIGHTS[4] if hits.get(4) else 0)
+    star_7 = STAR_WEIGHTS[7] if hits.get(7) else 0
+    star_59 = STAR_WEIGHTS[9] if hits.get(9) else (STAR_WEIGHTS[5] if hits.get(5) else 0)
 
-    shift = -1 if tide == "ebb_danger" else 0
-    warn_min = max(3, 4 + shift)
-    danger_min = max(6, 7 + shift)
+    star_count = star_1 + star_8 + star_2 + star_46 + star_7 + star_59
+    max_stars = 11
 
-    if star_count >= danger_min or (hits.get(6) and hits.get(7)) or (hits.get(9) and (hits.get(6) or hits.get(7))):
+    danger_min = 5 if tide == "ebb_danger" else 6
+    warn_min = 3
+
+    if star_count >= danger_min:
         grade = "위험"
-    elif star_count >= warn_min or hits.get(6) or hits.get(7) or hits.get(9):
+        action = "위험, 매도 검토"
+    elif star_count >= warn_min:
         grade = "경고"
+        action = "주의, 비중 점검"
     else:
         grade = "안전"
-    return star_count, max_stars, grade
+        action = "관찰"
+
+    return star_count, max_stars, grade, action
 
 
-def decide_action(star_count: int, grade: str, hits: dict[int, bool], tide: str = "flood") -> str:
-    hit_strong = bool(hits.get(6) or hits.get(7))
-    is_ebb_danger = tide == "ebb_danger"
-
-    if grade == "위험" or (is_ebb_danger and star_count >= 5):
-        return "전량 매도"
-    if hit_strong:
-        return "30~50% 매도"
-    if grade == "경고":
-        return "20~30% 매도" if hits.get(9) else "부분 점검/20% 매도"
-    return "보유"
-
-
-def compute_star_risk_9(
+def compute_star_risk_11(
     df: pd.DataFrame,
     tide: str = "flood",
     window: int = DEFAULT_WINDOW_DAYS,
@@ -224,16 +222,15 @@ def compute_star_risk_9(
     context = compute_midterm_context(df)
 
     if df is None or df.empty or len(df) < 35:
-        star_count, max_stars, grade = _score_stars_and_grade(empty_hits, tide=tide)
+        star_count, max_stars, grade, action = _score_stars_11(empty_hits, tide=tide)
         details = [{"num": k, "name": STAR_LABELS[k], "hit": False, "note": ""} for k in range(1, 10)]
         return {
             "hits": empty_hits,
             "details": details,
             "star_count": star_count,
             "max_stars": max_stars,
-            "star_icons": "🟩" * 9,
             "grade": grade,
-            "action": decide_action(star_count, grade, empty_hits, tide=tide),
+            "action": action,
             "window_days": w,
             "context": context,
         }
@@ -266,23 +263,27 @@ def compute_star_risk_9(
     n = len(d)
     i = n - 1
     start = max(2, i - w + 1)
+    look_w = min(i, w)
 
-    look_1 = min(i, 5)
+    # ① 주가 상승 중 MACD 하락 (최근 5거래일 기준)
     s1 = bool(
-        look_1 >= 1
-        and close.iloc[i] > close.iloc[i - look_1]
+        look_w >= 1
+        and close.iloc[i] > close.iloc[i - look_w]
         and pd.notna(macd.iloc[i])
-        and pd.notna(macd.iloc[i - look_1])
-        and macd.iloc[i] < macd.iloc[i - look_1]
+        and pd.notna(macd.iloc[i - look_w])
+        and macd.iloc[i] < macd.iloc[i - look_w]
     )
 
+    # ② 20일선 이격 과열 (+15% 이상)
     disp_val = float(disp_20.iloc[i]) if pd.notna(disp_20.iloc[i]) else 0.0
     s2 = bool(pd.notna(disp_20.iloc[i]) and disp_val >= 15.0)
 
+    # ③ -2σ 급락 (참고 표시용, 별 미가산)
     sig_win = sigma_20.iloc[start : i + 1].dropna()
     sig_min = float(sig_win.min()) if not sig_win.empty else 0.0
     s3 = bool(not sig_win.empty and sig_min <= -2.0)
 
+    # ④ 20일선 이탈 + 거래량 증가
     s4 = False
     hit_4_note = ""
     for k in range(start, i + 1):
@@ -298,6 +299,7 @@ def compute_star_risk_9(
             hit_4_note = f"{_format_dt(d.index[k])}, vol {vr:.2f}x"
             break
 
+    # ⑤ 20일선 하락 전환
     ma20_down_5d = bool(
         i >= 5 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 5]) and ma20.iloc[i] < ma20.iloc[i - 5]
     )
@@ -306,6 +308,7 @@ def compute_star_risk_9(
     below_ma20_days = int((close.iloc[win_slice][valid_ma] < ma20.iloc[win_slice][valid_ma]).sum())
     s5 = bool(ma20_down_5d and below_ma20_days >= 3)
 
+    # ⑥ 이탈 후 반등 실패 + 거래량
     s6 = False
     hit_6_note = ""
     for k in range(max(2, start), i + 1):
@@ -324,6 +327,7 @@ def compute_star_risk_9(
             hit_6_note = f"{_format_dt(d.index[k])}, vol {vr:.2f}x"
             break
 
+    # ⑦ 폭발 거래량 + 윗꼬리 + 하락
     s7 = False
     hit_7_note = ""
     for k in range(max(1, start), i + 1):
@@ -336,50 +340,43 @@ def compute_star_risk_9(
             hit_7_note = f"{_format_dt(d.index[k])}, vol {vr_prev:.2f}x"
             break
 
-    vol_down_1w = bool(
-        look_1 >= 1 and pd.notna(vol.iloc[i]) and pd.notna(vol.iloc[i - look_1]) and vol.iloc[i] < vol.iloc[i - look_1]
+    # ⑧ ①에 거래량 감소까지 동반
+    vol_down_w = bool(
+        look_w >= 1 and pd.notna(vol.iloc[i]) and pd.notna(vol.iloc[i - look_w]) and vol.iloc[i] < vol.iloc[i - look_w]
     )
     vol_below_ma20 = bool(pd.notna(vol_ma20.iloc[i]) and vol.iloc[i] < vol_ma20.iloc[i])
-    s8 = bool(s1 and (vol_down_1w or vol_below_ma20))
+    s8 = bool(s1 and (vol_down_w or vol_below_ma20))
 
-    ma20_down_w = bool(i >= 5 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 5]) and ma20.iloc[i] < ma20.iloc[i - 5])
-    ma60_down_w = bool(
-        len(d) >= 65 and pd.notna(ma60.iloc[i]) and pd.notna(ma60.iloc[i - 5]) and ma60.iloc[i] < ma60.iloc[i - 5]
-    )
+    # ⑨ 20일선·60일선·20주선 동시 하향 (현재 상태 기준)
+    ma20_down_now = bool(i >= 1 and pd.notna(ma20.iloc[i]) and pd.notna(ma20.iloc[i - 1]) and ma20.iloc[i] < ma20.iloc[i - 1])
+    ma60_down_now = bool(i >= 1 and pd.notna(ma60.iloc[i]) and pd.notna(ma60.iloc[i - 1]) and ma60.iloc[i] < ma60.iloc[i - 1])
     w20_down, w20_note = _compute_weekly_ma20_down(d)
-    s9 = bool(ma20_down_w and ma60_down_w and w20_down)
+    s9 = bool(ma20_down_now and ma60_down_now and w20_down)
 
     hits = {1: s1, 2: s2, 3: s3, 4: s4, 5: s5, 6: s6, 7: s7, 8: s8, 9: s9}
-    star_count, max_stars, grade = _score_stars_and_grade(hits, tide=tide)
-    action = decide_action(star_count, grade, hits, tide=tide)
-
-    ma20_note = f"{below_ma20_days}/5일 하회, 5일선 {'↓' if ma20_down_5d else '→/↑'}"
-    note_9 = f"20d↓={ma20_down_w}, 60d↓={ma60_down_w}, {w20_note}"
+    star_count, max_stars, grade, action = _score_stars_11(hits, tide=tide)
 
     notes = {
-        1: "1주 상승+MACD↓" if s1 else "",
+        1: "5일 상승+MACD↓" if s1 else "",
         2: f"{disp_val:+.1f}%" if pd.notna(disp_20.iloc[i]) else "",
         3: f"min {sig_min:.2f}σ" if not sig_win.empty else "",
-        4: hit_4_note,
-        5: ma20_note,
+        4: "⑥ 반영됨(제외)" if (s4 and s6) else hit_4_note,
+        5: "⑨ 반영됨(제외)" if (s5 and s9) else f"{below_ma20_days}/5일 하회",
         6: hit_6_note,
         7: hit_7_note,
         8: "거래량 둔화+MACD↓" if s8 else "",
-        9: note_9,
+        9: f"20d↓={ma20_down_now}, 60d↓={ma60_down_now}, {w20_note}",
     }
     details = [
         {"num": k, "name": STAR_LABELS[k], "hit": hits[k], "note": notes[k]}
-        for k in range(1, 10)
+        for k in [1, 8, 2, 4, 6, 7, 5, 9, 3]
     ]
-
-    star_icons = "".join(("🟥" * STAR_WEIGHTS[k]) if hits[k] else "🟩" for k in range(1, 10))
 
     return {
         "hits": hits,
         "details": details,
         "star_count": star_count,
         "max_stars": max_stars,
-        "star_icons": star_icons,
         "grade": grade,
         "action": action,
         "window_days": w,
@@ -404,7 +401,7 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
         except Exception:
             tide = "flood"
 
-        star_res = compute_star_risk_9(df, tide=tide, window=window)
+        star_res = compute_star_risk_11(df, tide=tide, window=window)
         last_close = float(df["Close"].iloc[-1])
         pnl_pct = (last_close - buy_price) / buy_price * 100.0 if (buy_price and buy_price > 0) else None
 
@@ -419,7 +416,6 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
             "details": star_res["details"],
             "star_count": star_res["star_count"],
             "max_stars": star_res["max_stars"],
-            "star_icons": star_res["star_icons"],
             "grade": star_res["grade"],
             "action": star_res["action"],
             "context": star_res["context"],
@@ -428,11 +424,19 @@ def evaluate_ticker_1y(item: dict, run_date_str: str, window: int = DEFAULT_WIND
         return {"ticker": raw_ticker, "ok": False, "error": str(exc)[:120]}
 
 
-def _format_detail_line(d: dict) -> str:
+def _format_detail_line(d: dict, hits: dict[int, bool]) -> str:
     num = d["num"]
     hit = bool(d["hit"])
-    weight = STAR_WEIGHTS[num]
-    icon = ("🟥" * weight) if hit else "🟩"
+    if num == 3:
+        icon = "⚠️" if hit else "➖"
+    elif num == 4 and hits.get(6):
+        icon = "⬜"
+    elif num == 5 and hits.get(9):
+        icon = "⬜"
+    elif num == 8 and not hits.get(1):
+        icon = "🟩"
+    else:
+        icon = ("★" * STAR_WEIGHTS[num]) if hit else "🟩"
     note = f" ({d['note']})" if d.get("note") else ""
     return f"  {icon} {num}. {d['name']}{note}"
 
@@ -445,19 +449,33 @@ def build_alert_message(
 ) -> tuple[str, str]:
     ok_results = [r for r in results if r.get("ok")]
     errors = [r for r in results if not r.get("ok")]
-    safe_cnt = sum(1 for r in ok_results if r.get("grade") == "안전")
-    warn_cnt = sum(1 for r in ok_results if r.get("grade") == "경고")
-    danger_cnt = sum(1 for r in ok_results if r.get("grade") == "위험")
+
+    danger_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "위험"]
+    warn_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "경고"]
+    safe_tickers = [r["ticker"] for r in ok_results if r.get("grade") == "안전"]
+    error_tickers = [e["ticker"] for e in errors]
+
     flagged = [r for r in ok_results if r.get("grade") in ALERT_GRADES]
     targets = ok_results if include_all else flagged
 
     subject = (
-        f"[suik-pro-v3 일일 리포트] {run_date} | "
-        f"안전 {safe_cnt} · 경고 {warn_cnt} · 위험 {danger_cnt} · 오류 {len(errors)} (1y / {window}일창)"
+        f"[suik-pro-v3 최근 {window}거래일 리포트] {run_date} | "
+        f"위험 {len(danger_tickers)} · 경고 {len(warn_tickers)} · 안전 {len(safe_tickers)}"
+        + (f" · 오류 {len(error_tickers)}" if error_tickers else "")
     )
-    lines = [
-        f"점검 기준: 1y 조회 / 최소 1주일({window}거래일) 지표·추세 병행 / 9항목(6·7번 🟥🟥🟥, 9번 🟥🟥, 총 14별)",
-        f"요약: 성공 {len(ok_results)} · 오류 {len(errors)} (안전 {safe_cnt}, 경고 {warn_cnt}, 위험 {danger_cnt}) | 발송 모드: {'전체 일일 발송' if include_all else '경고·위험만 발송'}",
+
+    header_lines = [
+        f"위험: {', '.join(danger_tickers) if danger_tickers else '없음'}",
+        f"경고: {', '.join(warn_tickers) if warn_tickers else '없음'}",
+        f"안전: {', '.join(safe_tickers) if safe_tickers else '없음'}",
+    ]
+    if error_tickers:
+        header_lines.append(f"오류: {', '.join(error_tickers)}")
+
+    lines = header_lines + [
+        "",
+        f"점검 기준: 최근 {window}거래일 핵심 / 1y 조회 / 11별 시험안(④·⑥ max, ⑤·⑨ max, ③ 참고)",
+        f"요약: 성공 {len(ok_results)} · 오류 {len(errors)} (위험 {len(danger_tickers)}, 경고 {len(warn_tickers)}, 안전 {len(safe_tickers)})",
         "",
     ]
 
@@ -469,18 +487,18 @@ def build_alert_message(
         r1m = f"{ctx['ret_1m_pct']:+.1f}%" if ctx.get("ret_1m_pct") is not None else "N/A"
         r3m = f"{ctx['ret_3m_pct']:+.1f}%" if ctx.get("ret_3m_pct") is not None else "N/A"
         dd3m = f"{ctx['dd_3m_pct']:+.1f}%" if ctx.get("dd_3m_pct") is not None else "N/A"
-        trend = ctx.get("trend_1_3m") or "N/A"
         guard_note = f" | 기준일={guard.get('as_of', 'N/A')}"
         if guard.get("anomaly"):
             guard_note += f" [가드: {guard['anomaly']}]"
 
         lines.append(
             f"[{r['ticker']}] {r['grade']} ({r['star_count']}/{r['max_stars']}별) | "
-            f"최종 결론: {r['action']} | tide={r['tide']} | 종가={r['close']:.2f} | 손익={pnl_str}{guard_note}"
+            f"행동: {r['action']} | tide={r['tide']} | 종가={r['close']:.2f} | 손익={pnl_str}{guard_note}"
         )
-        lines.append(f"  중기맥락: {trend} (1W {r1w}, 1M {r1m}, 3M {r3m}, 3M고점대비 {dd3m})")
+        lines.append(f"  중기맥락: {ctx.get('trend_1_3m', 'N/A')} (1W {r1w}, 1M {r1m}, 3M {r3m}, 3M고점대비 {dd3m})")
+        hits = r.get("hits") or {}
         for d in r.get("details") or []:
-            lines.append(_format_detail_line(d))
+            lines.append(_format_detail_line(d, hits))
         lines.append("")
 
     if errors:
@@ -535,11 +553,10 @@ def main() -> None:
         if res.get("ok"):
             active_nums = [str(k) for k, v in (res.get("hits") or {}).items() if v]
             hits_str = ",".join(active_nums) if active_nums else "-"
-            ctx = res.get("context") or {}
             guard = res.get("guard") or {}
             print(
                 f"[CHECK] {res['ticker']} | as_of={guard.get('as_of')} | tide={res['tide']} | "
-                f"trend={ctx.get('trend_1_3m')} | {res['grade']}({res['star_count']}/{res['max_stars']}) | "
+                f"{res['grade']}({res['star_count']}/{res['max_stars']}) | "
                 f"action={res['action']} | hits={hits_str}"
                 + (f" | guard={guard['anomaly']}" if guard.get("anomaly") else "")
             )
