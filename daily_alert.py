@@ -2,24 +2,21 @@ import csv
 import os
 import smtplib
 from email.mime.text import MIMEText
-import pandas as pd
 
-# app.py에 있는 함수 이름을 맞춰서 가져옵니다.
-# (실제 함수명이 다르면 이 import 줄만 맞추면 됩니다.)
 from app import (
     analyze_market_tide,
     compute_risk_score_100,
     fetch_stock_data,
 )
 
-ALERT_GRADES = {"주의", "경고", "최고위험"}
+ALERT_GRADES = {"주의", "경고", "최고위험", "위험"}
 
 
 def load_portfolio(path: str = "portfolio.csv"):
     rows = []
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
-            ticker = (row.get("ticker") or "").strip()
+            ticker = (row.get("ticker") or "").strip().upper()
             if not ticker:
                 continue
             rows.append(
@@ -36,17 +33,30 @@ def load_portfolio(path: str = "portfolio.csv"):
 def build_alert_message(portfolio):
     triggered = []
     for item in portfolio:
-        ticker, is_kr, df = fetch_stock_data(item["ticker"], period="1y")
+        raw_ticker = item["ticker"]
+        market_code = item["market"]
+
+        if market_code == "KQ" and not raw_ticker.endswith((".KS", ".KQ")):
+            query_ticker = f"{raw_ticker}.KQ"
+        elif market_code == "KR" and not raw_ticker.endswith((".KS", ".KQ")):
+            query_ticker = f"{raw_ticker}.KS"
+        else:
+            query_ticker = raw_ticker
+
+        ticker, is_kr, df = fetch_stock_data(query_ticker, period="1y")
         if df is None or df.empty:
+            print(f"[SKIP] {raw_ticker} ({market_code}) -> 데이터 없음")
             continue
 
         market = analyze_market_tide(is_kr)
         risk = compute_risk_score_100(df, tide=market.get("tide", "flood"))
-        grade = risk.get("grade", "안정")
+        grade = str(risk.get("grade", "안정")).strip()
         score = risk.get("score", 0)
+        last_close = float(df["Close"].iloc[-1])
+
+        print(f"[CHECK] {ticker} | 종가={last_close:,.2f} | 점수={score} | 등급={grade}")
 
         if grade in ALERT_GRADES:
-            last_close = float(df["Close"].iloc[-1])
             buy_price = item["buy_price"]
             pnl_pct = ((last_close - buy_price) / buy_price * 100) if buy_price > 0 else 0.0
             reasons = "\n    - ".join(risk.get("reasons", [])[:5]) or "세부 사유 없음"
